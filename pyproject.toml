@@ -24,7 +24,7 @@ dependencies = [
     "pillow>=13.0.0",
     "psycopg[binary]>=3.3.8",
     "python-dotenv>=1.2.4",
-    "redis>=6.2.0",
+    "redis>=8.2.0",
     "sentry-sdk[django]>=2.63.0",
     "whitenoise>=6.12.0",
 ]

@@ -61,6 +61,7 @@ jobs:
           target: test
           load: true
           tags: pisa-test:ci
+          build-args: APT_REFRESH=${{ github.run_id }}
           cache-from: type=gha
           # Only write the cache from main, so PRs reuse main's layers without each branch
           # repopulating the (size-limited) Actions cache.

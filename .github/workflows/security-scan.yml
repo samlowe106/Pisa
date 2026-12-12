@@ -93,6 +93,7 @@ jobs:
           target: runtime
           load: true
           tags: pisa-runtime:scan
+          build-args: APT_REFRESH=${{ github.run_id }}
           cache-from: type=gha
           # Only write the cache from main (see tests.yml).
           cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max' || '' }}

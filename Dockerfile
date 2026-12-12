@@ -107,6 +107,14 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # --- runtime (default target): lean production image, no compilers, no build tooling ---
 FROM base AS runtime
 
+# Debian often ships a security fix before debian:trixie-slim is republished, and until then
+# the base stage's apt layer stays a cache hit. CI passes a fresh APT_REFRESH so this upgrade
+# reruns every build without invalidating the expensive build stage.
+ARG APT_REFRESH
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    apt-get update && apt-get upgrade -y
+
 # Root-owned on purpose: the app user has no reason to modify the interpreter.
 COPY --from=build /opt/python /opt/python
 COPY --from=build --chown=app:app /opt/venv /opt/venv

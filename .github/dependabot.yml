@@ -1,20 +1,20 @@
 version: 2
+# One PR per ecosystem per month: every group matches all packages and update types, majors
+# included, so routine bumps don't arrive as a pile of single-package PRs.
 updates:
   # pip-audit in security-scan.yml gates on uv.lock, so keep it current here.
   - package-ecosystem: uv
     directory: /
     schedule:
-      interval: weekly
-      day: monday
+      interval: monthly
     groups:
-      python-minor-patch:
-        update-types: [minor, patch]
+      python:
+        patterns: ["*"]
 
   - package-ecosystem: github-actions
     directory: /
     schedule:
-      interval: weekly
-      day: monday
+      interval: monthly
     groups:
       actions:
         patterns: ["*"]
@@ -22,20 +22,17 @@ updates:
   - package-ecosystem: docker
     directory: /
     schedule:
-      interval: weekly
-      day: monday
+      interval: monthly
 
   - package-ecosystem: docker-compose
     directory: /
     schedule:
-      interval: weekly
-      day: monday
+      interval: monthly
 
   - package-ecosystem: npm
     directory: /
     schedule:
-      interval: weekly
-      day: monday
+      interval: monthly
     groups:
-      npm-minor-patch:
-        update-types: [minor, patch]
+      npm:
+        patterns: ["*"]

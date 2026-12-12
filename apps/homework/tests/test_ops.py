@@ -24,11 +24,16 @@ class HealthEndpointTests(TestCase):
         self.assertEqual(response.json(), {"status": "ok", "database": "ok"})
 
     def test_degraded_when_db_unreachable(self):
-        with mock.patch("pisa.health.connection") as conn:
+        with (
+            mock.patch("pisa.health.connection") as conn,
+            self.assertLogs("pisa.health", level="ERROR") as health_logs,
+            self.assertLogs("django.request", level="ERROR"),
+        ):
             conn.cursor.side_effect = RuntimeError("db down")
             response = self.client.get("/healthz")
         self.assertEqual(response.status_code, 503)
         self.assertEqual(response.json()["database"], "error")
+        self.assertIn("database check failed", health_logs.output[0])
 
 
 class EnvBoolTests(SimpleTestCase):

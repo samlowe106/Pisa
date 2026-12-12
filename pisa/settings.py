@@ -219,6 +219,13 @@ else:
         "default": {
             "ENGINE": "django.db.backends.sqlite3",
             "NAME": str(BASE_DIR / "data" / "db.sqlite3"),
+            # Daphne requests and Lean grading write concurrently. WAL lets readers proceed
+            # during a write, and IMMEDIATE takes the write lock at BEGIN so two transactions
+            # can't both read and then deadlock upgrading to write.
+            "OPTIONS": {
+                "init_command": "PRAGMA journal_mode=WAL;",
+                "transaction_mode": "IMMEDIATE",
+            },
         }
     }
 
@@ -396,7 +403,9 @@ if SENTRY_DSN:
             "SENTRY_ENVIRONMENT", "development" if DEBUG else "production"
         ),
         traces_sample_rate=float(os.environ.get("SENTRY_TRACES_SAMPLE_RATE", "0")),
-        send_default_pii=False,
+        # sentry-sdk 3 replaced send_default_pii with data_collection and collects user
+        # identity by default; these two keys keep the old send_default_pii=False behavior.
+        data_collection={"user_info": False, "cookies": {"mode": "off"}},
     )
 # endregion
 

@@ -1,4 +1,5 @@
 from .assignments import (
+    AssignmentAttachSourceFileView,
     AssignmentCreateView,
     AssignmentDetailView,
     AssignmentListView,
@@ -31,6 +32,7 @@ from .problems import (
 )
 
 __all__ = [
+    "AssignmentAttachSourceFileView",
     "AssignmentCreateView",
     "AssignmentDetailView",
     "AssignmentListView",

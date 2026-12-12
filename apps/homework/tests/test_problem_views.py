@@ -6,7 +6,13 @@ from django.test import SimpleTestCase, TestCase, override_settings
 from django.urls import reverse
 
 from apps.homework.lean_runner import get_lean_executable, parse_lean_feedback
-from apps.homework.models import LeanSourceFile, Problem, Submission
+from apps.homework.models import (
+    LeanSourceFile,
+    Problem,
+    ProblemBlock,
+    ProblemSourceFile,
+    Submission,
+)
 from apps.homework.views.problems import build_problem_pager
 
 from .utils import make_role_matrix, requires_lean
@@ -75,13 +81,12 @@ class ProblemDetailViewTests(TestCase):
         Problem.objects.create(
             assignment=self.m["assignment"], title="P2", points=1, order=1
         )
-        # A source file imported by the assignment and shown on problem 1, so the detail page
-        # exercises both the staff (tagged-visibility) and student (visible-only) file lists.
+        # A source file shown on problem 1, so the detail page exercises both the staff
+        # (tagged-visibility) and student (visible-only) file lists.
         source = LeanSourceFile.objects.create(
             title="Prelude", slug="prelude", created_by=self.m["instructor"]
         )
-        self.m["assignment"].source_files.add(source)
-        self.m["problem"].visible_source_files.add(source)
+        ProblemSourceFile.objects.create(problem=self.m["problem"], file=source)
 
     def test_staff_detail_renders_with_pager_and_source_files(self):
         self.client.force_login(self.m["instructor"])
@@ -95,6 +100,20 @@ class ProblemDetailViewTests(TestCase):
         response = self.client.get("/courses/test-course/hw1/2/")
         self.assertEqual(response.status_code, 200)
         self.assertFalse(response.context["can_edit"])
+
+    def test_leading_text_blocks_render_above_source_files(self):
+        problem = self.m["problem"]
+        problem.blocks.update(order=2)
+        statement = ProblemBlock.objects.create(
+            problem=problem, block_type=ProblemBlock.BlockType.TEXT, order=0
+        )
+        hint = ProblemBlock.objects.create(
+            problem=problem, block_type=ProblemBlock.BlockType.TEXT, order=3
+        )
+        self.client.force_login(self.m["student"])
+        context = self.client.get("/courses/test-course/hw1/1/").context
+        self.assertEqual(context["intro_blocks"], [statement])
+        self.assertEqual(context["body_blocks"][-1], hint)
 
 
 class ProblemRunSubmitTests(TestCase):
@@ -134,7 +153,7 @@ class ProblemRunSubmitTests(TestCase):
         )
         self.assertEqual(response.status_code, 200)
         payload = response.json()
-        self.assertEqual(payload["status"], Submission.STATUS_PASSED)
+        self.assertEqual(payload["status"], Submission.Status.PASSED)
         self.assertEqual(payload["score"], self.m["problem"].points)
         self.assertTrue(
             Submission.objects.filter(
@@ -168,3 +187,103 @@ class ProblemCreateUpdateViewTests(TestCase):
         response = self.client.get(url)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.context["assignment"], self.m["assignment"])
+
+
+class ProblemSourceFileTests(TestCase):
+    """Per-problem file attachments: the problem form's file formset, the cross-problem
+    visibility warning, and the assignment page's attach-to-all action."""
+
+    def setUp(self):
+        self.m = make_role_matrix()
+        self.p2 = Problem.objects.create(
+            assignment=self.m["assignment"], title="P2", points=1, order=1
+        )
+        self.lib = LeanSourceFile.objects.create(
+            title="Lib", slug="lib", created_by=self.m["instructor"]
+        )
+        self.update_url = reverse(
+            "homework:problem_update",
+            kwargs={
+                "course_slug": "test-course",
+                "assignment_slug": "hw1",
+                "number": 1,
+            },
+        )
+        self.attach_url = reverse(
+            "homework:assignment_attach_source_file",
+            kwargs={"course_slug": "test-course", "assignment_slug": "hw1"},
+        )
+
+    def _post_problem(self, *file_rows):
+        data = {
+            "points": 1,
+            "order": 0,
+            "blocks-TOTAL_FORMS": "0",
+            "blocks-INITIAL_FORMS": "0",
+            "source_file_links-TOTAL_FORMS": str(len(file_rows)),
+            "source_file_links-INITIAL_FORMS": "0",
+        }
+        for i, (source_file, visible) in enumerate(file_rows):
+            data[f"source_file_links-{i}-file"] = source_file.pk
+            if visible:
+                data[f"source_file_links-{i}-visible"] = "on"
+        return self.client.post(self.update_url, data)
+
+    def test_problem_form_attaches_a_hidden_file(self):
+        self.client.force_login(self.m["instructor"])
+        response = self._post_problem((self.lib, False))
+        self.assertEqual(response.status_code, 302)
+        link = self.m["problem"].source_file_links.get()
+        self.assertEqual((link.file, link.visible), (self.lib, False))
+
+    def test_problem_form_rejects_the_same_file_twice(self):
+        self.client.force_login(self.m["instructor"])
+        response = self._post_problem((self.lib, True), (self.lib, False))
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(self.m["problem"].source_file_links.exists())
+
+    def test_problem_form_offers_only_attachable_files(self):
+        LeanSourceFile.objects.create(title="Other", slug="other")
+        self.client.force_login(self.m["instructor"])
+        response = self.client.get(self.update_url)
+        file_field = response.context["source_file_formset"].forms[0].fields["file"]
+        self.assertEqual(list(file_field.queryset), [self.lib])
+
+    def test_warns_when_hidden_here_but_visible_on_another_problem(self):
+        ProblemSourceFile.objects.create(
+            problem=self.m["problem"], file=self.lib, visible=False
+        )
+        ProblemSourceFile.objects.create(problem=self.p2, file=self.lib, visible=True)
+        self.client.force_login(self.m["instructor"])
+        warnings = self.client.get(self.update_url).context["visibility_warnings"]
+        self.assertEqual(warnings, [{"file": self.lib, "problem": "P2"}])
+
+    def test_attach_to_all_problems_keeps_existing_visibility(self):
+        ProblemSourceFile.objects.create(problem=self.p2, file=self.lib, visible=True)
+        self.client.force_login(self.m["instructor"])
+        response = self.client.post(self.attach_url, {"file": self.lib.pk})
+        self.assertEqual(response.status_code, 302)
+        visibility = dict(
+            ProblemSourceFile.objects.filter(file=self.lib).values_list(
+                "problem_id", "visible"
+            )
+        )
+        self.assertEqual(visibility, {self.m["problem"].pk: False, self.p2.pk: True})
+
+    def test_attach_to_all_requires_edit_access(self):
+        self.client.force_login(self.m["ta"])
+        response = self.client.post(self.attach_url, {"file": self.lib.pk})
+        self.assertEqual(response.status_code, 404)
+        self.assertFalse(ProblemSourceFile.objects.exists())
+
+    def test_students_see_only_visible_files_on_the_assignment_page(self):
+        hidden = LeanSourceFile.objects.create(title="Hidden", slug="hidden")
+        ProblemSourceFile.objects.create(problem=self.m["problem"], file=self.lib)
+        ProblemSourceFile.objects.create(problem=self.p2, file=hidden, visible=False)
+        url = "/courses/test-course/hw1/"
+        self.client.force_login(self.m["student"])
+        self.assertEqual(list(self.client.get(url).context["source_files"]), [self.lib])
+        self.client.force_login(self.m["ta"])
+        self.assertEqual(
+            list(self.client.get(url).context["source_files"]), [self.lib, hidden]
+        )

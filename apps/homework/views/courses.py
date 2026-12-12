@@ -21,7 +21,7 @@ from ..forms import (
     CourseForm,
     CourseRenewForm,
 )
-from ..models import Course, Problem
+from ..models import Course, Problem, Role
 from ..ops import course_lineage_tree, renew_course
 from ..reporting import (
     _GRADE_LETTERS,
@@ -40,9 +40,6 @@ from .mixins import StaffRequiredMixin
 if TYPE_CHECKING:
     from django.db.models import QuerySet
     from django.http import HttpResponse
-
-# POST `role` value -> the Course M2M it maps to.
-ROLE_RELATIONS = {"instructor": "instructors", "ta": "tas", "student": "students"}
 
 
 class CourseListView(LoginRequiredMixin, TemplateView):
@@ -339,7 +336,7 @@ class CourseCreateView(LoginRequiredMixin, StaffRequiredMixin, CreateView):
         response = super().form_valid(form)
         form.apply_rosters(self.object)
         # The admin who creates a course starts as one of its instructors.
-        self.object.instructors.add(self.request.user)
+        self.object.enroll(self.request.user, Role.INSTRUCTOR)
         return response
 
 
@@ -404,7 +401,7 @@ class CourseEnrollView(LoginRequiredMixin, View):
         course = get_object_or_404(Course, slug=slug)
         if course.is_course_staff(request.user):
             return HttpResponseBadRequest("Course staff cannot enrol as students.")
-        course.students.add(request.user)
+        course.enroll(request.user, Role.STUDENT)
         return redirect("homework:course_detail", slug=slug)
 
 
@@ -422,7 +419,7 @@ class CourseAddMemberView(LoginRequiredMixin, View):
     def post(self, request, slug: str) -> HttpResponse:
         course = get_object_or_404(Course, slug=slug)
         role = request.POST.get("role")
-        if role not in ROLE_RELATIONS:
+        if role not in Role.values:
             return HttpResponseBadRequest("Unknown role.")
         if not _can_manage_role(course, request.user, role):
             raise PermissionDenied
@@ -435,11 +432,7 @@ class CourseAddMemberView(LoginRequiredMixin, View):
         if member is None:
             messages.error(request, f"No user found matching “{identifier}”.")
             return redirect("homework:course_detail", slug=slug)
-        # Roles are exclusive within a course.
-        course.instructors.remove(member)
-        course.tas.remove(member)
-        course.students.remove(member)
-        getattr(course, ROLE_RELATIONS[role]).add(member)
+        course.enroll(member, role)
         messages.success(request, f"Added {display_name(member)} as {role}.")
         return redirect("homework:course_detail", slug=slug)
 
@@ -450,11 +443,11 @@ class CourseRemoveMemberView(LoginRequiredMixin, View):
     def post(self, request, slug: str) -> HttpResponse:
         course = get_object_or_404(Course, slug=slug)
         role = request.POST.get("role")
-        if role not in ROLE_RELATIONS:
+        if role not in Role.values:
             return HttpResponseBadRequest("Unknown role.")
         if not _can_manage_role(course, request.user, role):
             raise PermissionDenied
         member = get_object_or_404(get_user_model(), pk=request.POST.get("user_id"))
-        getattr(course, ROLE_RELATIONS[role]).remove(member)
+        course.enrollments.filter(user=member, role=role).delete()
         messages.success(request, f"Removed {display_name(member)}.")
         return redirect("homework:course_detail", slug=slug)

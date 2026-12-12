@@ -15,6 +15,7 @@ from apps.homework.models import (
     Course,
     LeanSourceFile,
     Problem,
+    Role,
     Submission,
 )
 
@@ -26,7 +27,7 @@ def _course_post(**overrides):
         "title": "New Course",
         "slug": "new-course",
         "description": "",
-        "scoring_method": Course.SCORING_BEST,
+        "scoring_method": Course.Scoring.BEST,
         "grade_a_min": 90,
         "grade_b_min": 80,
         "grade_c_min": 70,
@@ -134,7 +135,7 @@ class ExportContentTests(TestCase):
             problem=self.m["problem"],
             user=self.m["student"],
             code="x",
-            status=Submission.STATUS_PASSED,
+            status=Submission.Status.PASSED,
         )
 
     def test_csv_has_a_row_for_the_submission(self):
@@ -278,7 +279,7 @@ class GradesViewTests(TestCase):
             problem=self.m["problem"],
             user=self.m["student"],
             code="x",
-            status=Submission.STATUS_PASSED,
+            status=Submission.Status.PASSED,
         )
 
     def test_student_sees_their_own_grades_page(self):
@@ -384,7 +385,6 @@ class AssignmentCreateUpdateTests(TestCase):
             "problems-MAX_NUM_FORMS": "1000",
             "problems-0-id": str(problem.pk),
             "problems-0-title": "P1",
-            "problems-0-statement": "",
             "problems-0-required_code": "",
             "problems-0-grading_stub": "",
             "problems-0-points": "1",
@@ -421,12 +421,12 @@ class CourseDetailStatsAndMemberTests(TestCase):
             problem=self.m["problem"],
             user=self.m["student"],
             code="x",
-            status=Submission.STATUS_PASSED,
+            status=Submission.Status.PASSED,
         )
         sibling = Course.objects.create(
             title="Test Course", slug="test-course-2", renewed_from=self.m["course"]
         )
-        sibling.instructors.add(self.m["instructor"])
+        sibling.enroll(self.m["instructor"], Role.INSTRUCTOR)
         self.client.force_login(self.m["instructor"])
         url = reverse("homework:course_detail", kwargs={"slug": "test-course"})
         response = self.client.get(url, {"cmp": sibling.slug})
@@ -519,7 +519,7 @@ class CourseDetailLineageTests(TestCase):
         renewed = Course.objects.create(
             title="Test Course", slug="test-course-2", renewed_from=self.m["course"]
         )
-        renewed.instructors.add(self.m["instructor"])
+        renewed.enroll(self.m["instructor"], Role.INSTRUCTOR)
         self.client.force_login(self.m["instructor"])
         url = reverse("homework:course_detail", kwargs={"slug": "test-course"})
         response = self.client.get(url)

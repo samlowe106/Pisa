@@ -18,6 +18,8 @@ from apps.homework.models import (
     LeanSourceFile,
     Problem,
     ProblemBlock,
+    ProblemSourceFile,
+    Role,
     Submission,
 )
 
@@ -131,7 +133,7 @@ class Command(BaseCommand):
             instructors=[teacher, instructor],
             tas=[ta],
             students=[student, student2, student3],
-            scoring=Course.SCORING_BEST,
+            scoring=Course.Scoring.BEST,
             thumbnail_preset="aurora.svg",
         )
         foundations = self._assignment(
@@ -140,10 +142,11 @@ class Command(BaseCommand):
             "Foundations",
             teacher,
             published=True,
-            source_files=[definition_file, addition_file],
         )
         p1 = self._mynat_problem(foundations, definition_file, addition_file)
         p2 = self._simple_problem(foundations, "Successor facts", 2, TRIVIAL_CODE)
+        # Compiled in but hidden: shows the per-problem visibility toggle.
+        self._attach(p2, [definition_file, addition_file], visible=False)
         # A draft (unpublished) assignment drives the staff card's "drafts" badge.
         self._assignment(
             intro, "wip-induction", "Induction (draft)", teacher, published=False
@@ -157,7 +160,7 @@ class Command(BaseCommand):
             "A gentle introduction to writing proofs with tactics.",
             instructors=[instructor],
             students=[student],
-            scoring=Course.SCORING_RECENT,
+            scoring=Course.Scoring.RECENT,
             thumbnail_preset="meadow.svg",
         )
         logic = self._assignment(
@@ -173,7 +176,7 @@ class Command(BaseCommand):
             "An older course, kept around for reference.",
             instructors=[instructor],
             students=[student],
-            scoring=Course.SCORING_SUPERSCORE,
+            scoring=Course.Scoring.SUPERSCORE,
             thumbnail_preset="ember.svg",
             is_active=False,
             grade_bands=(85, 75, 65, 55),
@@ -189,14 +192,14 @@ class Command(BaseCommand):
         # region Submissions -> grades
         # student: F in Intro (1/2), A in the other two -> shows the full colour range and an
         # open assignment. student2 aces Intro, student3 fails it -> real class averages.
-        self._submit(student, p1, Submission.STATUS_PASSED)
-        self._submit(student, p2, Submission.STATUS_FAILED)
-        self._submit(student2, p1, Submission.STATUS_PASSED)
-        self._submit(student2, p2, Submission.STATUS_PASSED)
-        self._submit(student3, p1, Submission.STATUS_FAILED)
-        self._submit(student3, p2, Submission.STATUS_FAILED)
-        self._submit(student, p_logic, Submission.STATUS_PASSED)
-        self._submit(student, p_legacy, Submission.STATUS_PASSED)
+        self._submit(student, p1, Submission.Status.PASSED)
+        self._submit(student, p2, Submission.Status.FAILED)
+        self._submit(student2, p1, Submission.Status.PASSED)
+        self._submit(student2, p2, Submission.Status.PASSED)
+        self._submit(student3, p1, Submission.Status.FAILED)
+        self._submit(student3, p2, Submission.Status.FAILED)
+        self._submit(student, p_logic, Submission.Status.PASSED)
+        self._submit(student, p_legacy, Submission.Status.PASSED)
         # endregion
 
         self.stdout.write(
@@ -237,7 +240,7 @@ class Command(BaseCommand):
         instructors: Sequence[AuthUser] = (),
         tas: Sequence[AuthUser] = (),
         students: Sequence[AuthUser] = (),
-        scoring: str = Course.SCORING_BEST,
+        scoring: str = Course.Scoring.BEST,
         thumbnail_preset: str = "",
         is_active: bool = True,
         grade_bands: tuple[int, int, int, int] | None = None,
@@ -253,9 +256,13 @@ class Command(BaseCommand):
             a, b, c, d = grade_bands
             defaults.update(grade_a_min=a, grade_b_min=b, grade_c_min=c, grade_d_min=d)
         course, _ = Course.objects.get_or_create(slug=slug, defaults=defaults)
-        course.instructors.add(*instructors)
-        course.tas.add(*tas)
-        course.students.add(*students)
+        for role, members in (
+            (Role.INSTRUCTOR, instructors),
+            (Role.TA, tas),
+            (Role.STUDENT, students),
+        ):
+            for member in members:
+                course.enroll(member, role)
         return course
 
     def _assignment(
@@ -266,7 +273,6 @@ class Command(BaseCommand):
         owner: AuthUser,
         *,
         published: bool,
-        source_files: Sequence[LeanSourceFile] = (),
     ) -> Assignment:
         assignment, _ = Assignment.objects.get_or_create(
             course=course,
@@ -278,9 +284,15 @@ class Command(BaseCommand):
                 "is_published": published,
             },
         )
-        if source_files:
-            assignment.source_files.add(*source_files)
         return assignment
+
+    def _attach(
+        self, problem: Problem, files: Sequence[LeanSourceFile], *, visible: bool
+    ) -> None:
+        for source_file in files:
+            ProblemSourceFile.objects.get_or_create(
+                problem=problem, file=source_file, defaults={"visible": visible}
+            )
 
     def _simple_problem(
         self, assignment: Assignment, title: str, order: int, code: str
@@ -290,7 +302,6 @@ class Command(BaseCommand):
             assignment=assignment,
             title=title,
             defaults={
-                "statement": f"{title}: practice problem.",
                 "required_code": "",
                 "grading_stub": "",
                 "order": order,
@@ -300,9 +311,15 @@ class Command(BaseCommand):
         if not problem.blocks.exists():
             ProblemBlock.objects.create(
                 problem=problem,
-                block_type=ProblemBlock.BLOCK_TYPE_EDITABLE_CODE,
-                content=code,
+                block_type=ProblemBlock.BlockType.TEXT,
+                content=f"{title}: practice problem.",
                 order=0,
+            )
+            ProblemBlock.objects.create(
+                problem=problem,
+                block_type=ProblemBlock.BlockType.EDITABLE_CODE,
+                content=code,
+                order=1,
             )
         return problem
 
@@ -317,7 +334,6 @@ class Command(BaseCommand):
             assignment=assignment,
             title="MyNat Addition",
             defaults={
-                "statement": "Use the MyNat definitions and addition axioms to prove a + 0 = a.",
                 "required_code": "",
                 "grading_stub": "",
                 "order": 1,
@@ -327,29 +343,35 @@ class Command(BaseCommand):
         if not problem.blocks.exists():
             ProblemBlock.objects.create(
                 problem=problem,
-                block_type=ProblemBlock.BLOCK_TYPE_TEXT,
-                content="This problem imports the `MyNat` definition and addition axioms.",
+                block_type=ProblemBlock.BlockType.TEXT,
+                content="Use the MyNat definitions and addition axioms to prove a + 0 = a.",
                 order=0,
             )
             ProblemBlock.objects.create(
                 problem=problem,
-                block_type=ProblemBlock.BLOCK_TYPE_FIXED_CODE,
-                content="open MyNat\n\n-- You can use `simp` with `add_zero` and `add_succ`.\n",
+                block_type=ProblemBlock.BlockType.TEXT,
+                content="This problem imports the `MyNat` definition and addition axioms.",
                 order=1,
             )
             ProblemBlock.objects.create(
                 problem=problem,
-                block_type=ProblemBlock.BLOCK_TYPE_EDITABLE_CODE,
-                content="theorem add_zero' (a : MyNat) : a + 0 = a := by\n  simp\n",
+                block_type=ProblemBlock.BlockType.FIXED_CODE,
+                content="open MyNat\n\n-- You can use `simp` with `add_zero` and `add_succ`.\n",
                 order=2,
             )
-        problem.visible_source_files.set([definition_file, addition_file])
+            ProblemBlock.objects.create(
+                problem=problem,
+                block_type=ProblemBlock.BlockType.EDITABLE_CODE,
+                content="theorem add_zero' (a : MyNat) : a + 0 = a := by\n  simp\n",
+                order=3,
+            )
+        self._attach(problem, [definition_file, addition_file], visible=True)
         return problem
 
     _RESULTS: ClassVar[dict[str, str]] = {
-        Submission.STATUS_PASSED: "Lean ran with no errors :)",
-        Submission.STATUS_FAILED: "error: unsolved goals\n⊢ a + 0 = a",
-        Submission.STATUS_ERROR: "Lean execution timed out.",
+        Submission.Status.PASSED: "Lean ran with no errors :)",
+        Submission.Status.FAILED: "error: unsolved goals\n⊢ a + 0 = a",
+        Submission.Status.ERROR: "Lean execution timed out.",
     }
 
     def _submit(self, user: AuthUser, problem: Problem, status: str) -> None:

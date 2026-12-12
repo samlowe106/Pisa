@@ -13,7 +13,7 @@ from typing import NamedTuple
 from django.db.models import Count, Q
 
 from . import stats
-from .models import Course, Problem, Submission
+from .models import Course, Enrollment, Problem, Role, Submission
 from .ops import course_family
 
 # (user_id, problem_id, status, created_at), as returned by Submission.objects.values_list().
@@ -29,7 +29,7 @@ def _passed_pairs(submission_rows, scoring_method: str) -> set[tuple[int, int]]:
     - "Best attempt" / "Superscored": any passing submission counts. (These two coincide while
       a problem is graded pass/fail as a whole; they would diverge only with per-part credit.)
     """
-    if scoring_method == Course.SCORING_RECENT:
+    if scoring_method == Course.Scoring.RECENT:
         latest: dict[tuple[int, int], tuple] = {}
         for user_id, problem_id, status, created_at in submission_rows:
             key = (user_id, problem_id)
@@ -39,12 +39,12 @@ def _passed_pairs(submission_rows, scoring_method: str) -> set[tuple[int, int]]:
         return {
             key
             for key, (_, status) in latest.items()
-            if status == Submission.STATUS_PASSED
+            if status == Submission.Status.PASSED
         }
     return {
         (user_id, problem_id)
         for user_id, problem_id, status, _ in submission_rows
-        if status == Submission.STATUS_PASSED
+        if status == Submission.Status.PASSED
     }
 
 
@@ -179,12 +179,18 @@ def course_cards_for(user) -> tuple[list[dict], list[dict]]:
     if user.is_staff:
         courses = Course.objects.all()
     else:
+        # A subquery, not a join, so the _student_count annotation below doesn't reuse this
+        # join and count only the viewer's own enrollment.
         courses = Course.objects.filter(
-            Q(instructors=user) | Q(tas=user) | Q(students=user)
-        ).distinct()
+            pk__in=Enrollment.objects.filter(user=user).values("course_id")
+        )
     # Roster size + draft count for the staff cards, computed in the list query (not N queries).
     courses = courses.annotate(
-        _student_count=Count("students", distinct=True),
+        _student_count=Count(
+            "enrollments",
+            filter=Q(enrollments__role=Role.STUDENT),
+            distinct=True,
+        ),
         _draft_count=Count(
             "assignments",
             filter=Q(assignments__is_published=False),

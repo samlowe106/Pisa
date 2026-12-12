@@ -5,7 +5,7 @@ here we test how submissions roll up into grades and section samples."""
 from django.contrib.auth import get_user_model
 from django.test import SimpleTestCase, TestCase
 
-from apps.homework.models import Assignment, Course, Problem, Submission
+from apps.homework.models import Assignment, Course, Problem, Role, Submission
 from apps.homework.ops import renew_course
 from apps.homework.reporting import (
     _passed_pairs,
@@ -20,8 +20,8 @@ from apps.homework.reporting import (
 
 User = get_user_model()
 
-PASSED = Submission.STATUS_PASSED
-FAILED = Submission.STATUS_FAILED
+PASSED = Submission.Status.PASSED
+FAILED = Submission.Status.FAILED
 
 
 class PassedPairsTests(SimpleTestCase):
@@ -29,37 +29,39 @@ class PassedPairsTests(SimpleTestCase):
 
     def test_best_counts_any_passing_attempt(self):
         rows = [(1, 10, PASSED, 1), (1, 10, FAILED, 2)]  # later attempt failed
-        self.assertEqual(_passed_pairs(rows, Course.SCORING_BEST), {(1, 10)})
+        self.assertEqual(_passed_pairs(rows, Course.Scoring.BEST), {(1, 10)})
 
     def test_superscore_matches_best_for_passfail_problems(self):
         rows = [(1, 10, FAILED, 1), (1, 10, PASSED, 2)]
-        self.assertEqual(_passed_pairs(rows, Course.SCORING_SUPERSCORE), {(1, 10)})
+        self.assertEqual(_passed_pairs(rows, Course.Scoring.SUPERSCORE), {(1, 10)})
 
     def test_recent_uses_only_the_latest_submission(self):
         # Passed first, then failed later -> most-recent policy does NOT count it.
         rows = [(1, 10, PASSED, 1), (1, 10, FAILED, 2)]
-        self.assertEqual(_passed_pairs(rows, Course.SCORING_RECENT), set())
+        self.assertEqual(_passed_pairs(rows, Course.Scoring.RECENT), set())
         # Failed first, then passed later -> counts.
         rows = [(1, 10, FAILED, 1), (1, 10, PASSED, 2)]
-        self.assertEqual(_passed_pairs(rows, Course.SCORING_RECENT), {(1, 10)})
+        self.assertEqual(_passed_pairs(rows, Course.Scoring.RECENT), {(1, 10)})
 
     def test_failing_only_never_counts(self):
         rows = [(1, 10, FAILED, 1), (2, 11, FAILED, 1)]
-        for method in (Course.SCORING_BEST, Course.SCORING_RECENT):
+        for method in (Course.Scoring.BEST, Course.Scoring.RECENT):
             self.assertEqual(_passed_pairs(rows, method), set())
 
 
-def _build_course(slug="grading", scoring=Course.SCORING_BEST):
+def _build_course(slug="grading", scoring=Course.Scoring.BEST):
     """A course with two published assignments (a1: P1+P2 = 10pts, a2: P3 = 10pts) and three
     students: s1 aces everything (100% -> A), s2 passes only P1 (25% -> F), s3 does nothing.
     """
     instructor = User.objects.create_user(f"{slug}_inst")
     course = Course.objects.create(title="Grading", slug=slug, scoring_method=scoring)
-    course.instructors.add(instructor)
+    course.enroll(instructor, Role.INSTRUCTOR)
     s1 = User.objects.create_user(f"{slug}_s1")
     s2 = User.objects.create_user(f"{slug}_s2")
     s3 = User.objects.create_user(f"{slug}_s3")
-    course.students.add(s1, s2, s3)
+    course.enroll(s1, Role.STUDENT)
+    course.enroll(s2, Role.STUDENT)
+    course.enroll(s3, Role.STUDENT)
 
     a1 = Assignment.objects.create(
         course=course, title="A1", slug="a1", created_by=instructor, is_published=True
@@ -113,7 +115,7 @@ class StudentSummaryTests(TestCase):
 
     def test_recent_scoring_can_revoke_a_pass(self):
         course = self.c["course"]
-        course.scoring_method = Course.SCORING_RECENT
+        course.scoring_method = Course.Scoring.RECENT
         course.save()
         # s1 re-submits P1 and now fails it -> recent policy drops that 5 points.
         p1 = Problem.objects.get(assignment=self.c["a1"], title="P1")
@@ -150,7 +152,7 @@ class StaffSummaryAndDistributionTests(TestCase):
     def test_distribution_marks_ungraded_when_no_points(self):
         empty = Course.objects.create(title="Empty", slug="empty")
         student = User.objects.create_user("empty_s")
-        empty.students.add(student)
+        empty.enroll(student, Role.STUDENT)
         dist = course_grade_distribution(empty)
         self.assertEqual(dist["ungraded"], 1)
         self.assertEqual(sum(dist["counts"].values()), 0)
@@ -193,7 +195,7 @@ class GradeChartAndCompareTests(TestCase):
             self.c["course"], term="T2", section="", created_by=self.c["instructor"]
         )
         st = User.objects.create_user("other_s1")
-        other.students.add(st)
+        other.enroll(st, Role.STUDENT)
         other_p1 = Problem.objects.get(assignment__course=other, title="P1")
         Submission.objects.create(problem=other_p1, user=st, code="x", status=PASSED)
 
@@ -213,7 +215,7 @@ class CourseCardsTests(TestCase):
         c = _build_course()
         # An inactive (previous) course the instructor also runs.
         old = Course.objects.create(title="Old", slug="old", is_active=False)
-        old.instructors.add(c["instructor"])
+        old.enroll(c["instructor"], Role.INSTRUCTOR)
 
         active, previous = course_cards_for(c["instructor"])
         active_slugs = {card["course"].slug for card in active}

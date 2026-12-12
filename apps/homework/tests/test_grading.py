@@ -18,7 +18,13 @@ from apps.homework.lean_runner import (
     grade_lean_submission,
     sanitize_lean_output,
 )
-from apps.homework.models import Problem, ProblemBlock, Submission
+from apps.homework.models import (
+    LeanSourceFile,
+    Problem,
+    ProblemBlock,
+    ProblemSourceFile,
+    Submission,
+)
 
 from .utils import make_role_matrix, requires_lean
 
@@ -118,13 +124,13 @@ class AssembleSubmissionSourceTests(TestCase):
         )
         fixed = ProblemBlock.objects.create(
             problem=problem,
-            block_type=ProblemBlock.BLOCK_TYPE_FIXED_CODE,
+            block_type=ProblemBlock.BlockType.FIXED_CODE,
             content="axiom instructor_prefix : True",
             order=0,
         )
         editable = ProblemBlock.objects.create(
             problem=problem,
-            block_type=ProblemBlock.BLOCK_TYPE_EDITABLE_CODE,
+            block_type=ProblemBlock.BlockType.EDITABLE_CODE,
             content="",
             order=1,
         )
@@ -146,7 +152,7 @@ class AssembleSubmissionSourceTests(TestCase):
         )
         ProblemBlock.objects.create(
             problem=problem,
-            block_type=ProblemBlock.BLOCK_TYPE_EDITABLE_CODE,
+            block_type=ProblemBlock.BlockType.EDITABLE_CODE,
             content="",
             order=0,
         )
@@ -155,6 +161,23 @@ class AssembleSubmissionSourceTests(TestCase):
         )
         self.assertIsNone(error)
         self.assertIn("theorem solo", student)
+
+    def test_hidden_source_files_compile_but_are_not_student_code(self):
+        problem, _fixed, editable = self._problem_with_blocks()
+        for slug, visible in (("shown", True), ("hidden", False)):
+            source = LeanSourceFile.objects.create(
+                title=slug, slug=slug, content=f"def {slug}_def := 1"
+            )
+            ProblemSourceFile.objects.create(
+                problem=problem, file=source, visible=visible
+            )
+        full, student, _error = assemble_lean_submission_source(
+            problem, {f"editable_code_{editable.pk}": "theorem t : True := trivial"}
+        )
+        self.assertIn("def shown_def", full)
+        self.assertIn("def hidden_def", full)
+        self.assertLess(full.index("def shown_def"), full.index("theorem t"))
+        self.assertNotIn("_def", student)
 
     def test_missing_editable_block_is_an_error(self):
         problem, _fixed, _editable = self._problem_with_blocks()
@@ -191,7 +214,7 @@ class GradePreScanTests(TestCase):
         status, message = grade_lean_submission(
             problem, "theorem t : True := trivial", "theorem t : True := trivial"
         )
-        self.assertEqual(status, Submission.STATUS_FAILED)
+        self.assertEqual(status, Submission.Status.FAILED)
         self.assertIn("required code", message)
 
     def test_disallowed_construct_in_student_code_is_rejected_before_lean(self):
@@ -201,7 +224,7 @@ class GradePreScanTests(TestCase):
             status, message = grade_lean_submission(
                 problem, code, code, user=self.m["student"]
             )
-        self.assertEqual(status, Submission.STATUS_FAILED)
+        self.assertEqual(status, Submission.Status.FAILED)
         self.assertIn(SCAN_REJECTION, message)
         self.assertIn("sorry", message)
         self.assertIn(str(self.m["student"]), logs.output[0])
@@ -231,7 +254,7 @@ class GradePreScanTests(TestCase):
         problem = self._problem()
         code = "theorem t : True := trivial"
         status, message = grade_lean_submission(problem, code, code)
-        self.assertEqual(status, Submission.STATUS_ERROR)
+        self.assertEqual(status, Submission.Status.ERROR)
         self.assertIn("Lean executable not found", message)
 
 
@@ -256,7 +279,7 @@ class GradeWithRealLeanTests(TestCase):
         problem = self._problem()
         code = "theorem t : True := trivial"
         status, _message = grade_lean_submission(problem, code, code)
-        self.assertEqual(status, Submission.STATUS_PASSED)
+        self.assertEqual(status, Submission.Status.PASSED)
 
     def test_axiom_backstop_catches_sorry_even_when_scan_allows_it(self):
         # allow-list `sorry` so the text scan passes; the axiom audit must still fail it.
@@ -266,7 +289,7 @@ class GradeWithRealLeanTests(TestCase):
             status, message = grade_lean_submission(
                 problem, code, code, user=self.m["student"]
             )
-        self.assertEqual(status, Submission.STATUS_FAILED)
+        self.assertEqual(status, Submission.Status.FAILED)
         self.assertIn(SORRY_REJECTION, message)
         self.assertIn(str(self.m["student"]), logs.output[0])
 
@@ -274,4 +297,4 @@ class GradeWithRealLeanTests(TestCase):
         problem = self._problem(axiom_target="t")
         code = "theorem t : True := trivial"
         status, _message = grade_lean_submission(problem, code, code)
-        self.assertEqual(status, Submission.STATUS_PASSED)
+        self.assertEqual(status, Submission.Status.PASSED)

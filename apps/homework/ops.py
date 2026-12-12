@@ -5,7 +5,15 @@ from typing import TypedDict
 
 from django.utils.text import slugify
 
-from .models import Assignment, Course, Problem, ProblemBlock
+from .models import (
+    STAFF_ROLES,
+    Assignment,
+    Course,
+    Enrollment,
+    Problem,
+    ProblemBlock,
+    ProblemSourceFile,
+)
 
 
 class LineageNode(TypedDict):
@@ -37,16 +45,20 @@ def _clone_problem(problem, new_assignment) -> Problem:
     new_problem = Problem.objects.create(
         assignment=new_assignment,
         title=problem.title,
-        statement=problem.statement,
         required_code=problem.required_code,
         grading_stub=problem.grading_stub,
         order=problem.order,
         points=problem.points,
         allowed_constructs=list(problem.allowed_constructs or []),
         axiom_target=problem.axiom_target,
-        allowed_axioms=problem.allowed_axioms,
+        allowed_axioms=list(problem.allowed_axioms or []),
     )
-    new_problem.visible_source_files.set(problem.visible_source_files.all())
+    ProblemSourceFile.objects.bulk_create(
+        ProblemSourceFile(
+            problem=new_problem, file_id=link.file_id, visible=link.visible
+        )
+        for link in problem.source_file_links.all()
+    )
     ProblemBlock.objects.bulk_create(
         [
             ProblemBlock(
@@ -73,7 +85,6 @@ def _clone_assignment(assignment, new_course, created_by) -> Assignment:
         is_published=assignment.is_published,
         due_date=None,  # new term: instructor sets fresh due dates
     )
-    new_assignment.source_files.set(assignment.source_files.all())
     for problem in assignment.problems.all():
         _clone_problem(problem, new_assignment)
     return new_assignment
@@ -101,8 +112,10 @@ def renew_course(course, *, term, section, created_by) -> Course:
         section=section,
         renewed_from=course,
     )
-    new_course.instructors.set(course.instructors.all())
-    new_course.tas.set(course.tas.all())
+    Enrollment.objects.bulk_create(
+        Enrollment(course=new_course, user_id=e.user_id, role=e.role)
+        for e in course.enrollments.filter(role__in=STAFF_ROLES)
+    )
 
     for assignment in course.assignments.all():
         _clone_assignment(assignment, new_course, created_by)

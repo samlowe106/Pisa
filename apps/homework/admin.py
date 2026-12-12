@@ -27,7 +27,7 @@ class ProblemAdmin(admin.ModelAdmin):
         "created_at",
     )
     list_filter = ("assignment",)
-    search_fields = ("title", "statement")
+    search_fields = ("title", "blocks__content")
 
 
 @admin.register(Submission)

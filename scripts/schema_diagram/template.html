@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Pisa database schema</title>
+<style>
+  :root {
+    --ink: #1f2430;
+    --muted: #6b7280;
+    --line: #d5d9e0;
+    --roster: #3b6fd4;
+    --content: #2f8f5b;
+    --files: #c27a12;
+    --grading: #8a4fc4;
+  }
+  html, body { margin: 0; background: #fff; }
+  body { font: 13px/1.35 "DejaVu Sans", "Helvetica Neue", Arial, sans-serif; color: var(--ink); }
+  /* Rendered at 2x for a crisp screenshot. */
+  #canvas { position: relative; transform: scale(2); transform-origin: 0 0; padding: 28px; }
+  h1 { margin: 0 0 4px; font-size: 20px; }
+  .sub { color: var(--muted); margin: 0 0 10px; }
+  .legend { display: flex; gap: 16px; margin-bottom: 22px; color: var(--muted); font-size: 12px; flex-wrap: wrap; }
+  .legend span::before { content: ""; display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; background: var(--c); }
+  .legend .badge { margin-right: 4px; }
+  #board { position: relative; }
+  svg { position: absolute; left: 0; top: 0; overflow: visible; }
+  .card { position: absolute; width: 330px; background: #fff; border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 1px 3px rgba(0,0,0,.07); overflow: hidden; }
+  .card header { padding: 7px 10px; color: #fff; background: var(--c); }
+  .card header b { font-size: 14px; }
+  .card header small { opacity: .85; margin-left: 6px; }
+  .row { display: flex; align-items: center; gap: 6px; padding: 3px 10px; border-top: 1px solid #f0f2f5; font-family: "DejaVu Sans Mono", Menlo, monospace; font-size: 12px; }
+  .row .name { flex: 1; white-space: nowrap; }
+  .row .type { color: var(--muted); white-space: nowrap; }
+  .row.key .name { font-weight: bold; }
+  .badge { font: bold 9px/1 "DejaVu Sans", Arial, sans-serif; padding: 2px 4px; border-radius: 3px; background: #eef0f4; color: #4b5563; }
+  .badge.PK { background: #fde68a; color: #7c5300; }
+  .badge.FK { background: #dbeafe; color: #1e40af; }
+  .badge.UQ, .badge.IDX { background: #e9d5ff; color: #5b21b6; }
+  .null { color: #9ca3af; font-size: 10px; }
+  .notes { padding: 5px 10px 7px; border-top: 1px solid var(--line); background: #fafbfc; color: var(--muted); font-size: 11px; }
+  .notes div { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  body.overview .row:not(.key), body.overview .notes { display: none; }
+  .edge { fill: none; stroke: #8b93a3; stroke-width: 1.4; }
+</style>
+</head>
+<body>
+<div id="canvas">
+  <h1>Pisa database schema</h1>
+  <p class="sub" id="subtitle"></p>
+  <div class="legend">
+    <span style="--c: var(--roster)">Roster</span>
+    <span style="--c: var(--content)">Course content</span>
+    <span style="--c: var(--files)">Lean source files</span>
+    <span style="--c: var(--grading)">Grading</span>
+    <em><i class="badge PK">PK</i>primary key <i class="badge FK">FK</i>foreign key, arrow points at the referenced row (cascades on delete; nullable ones set null) <i class="badge UQ">UQ</i>unique <i class="badge IDX">IDX</i>indexed</em>
+  </div>
+  <div id="board"><svg id="edges"></svg></div>
+</div>
+<script>
+const SCHEMA = /*SCHEMA*/[];
+const COL_W = 330, GAP = 120, V_GAP = 34;
+const overview = location.hash === "#overview";
+if (overview) document.body.classList.add("overview");
+document.getElementById("subtitle").textContent = overview
+  ? "Tables and the foreign keys between them."
+  : "Every app table with its columns, keys, and constraints. Generated from the Django models.";
+
+const board = document.getElementById("board");
+const svg = document.getElementById("edges");
+const cards = {};
+
+for (const t of SCHEMA) {
+  const card = document.createElement("div");
+  card.className = "card";
+  card.style.setProperty("--c", `var(--${t.group})`);
+  card.innerHTML = `<header><b>${t.model}</b><small>${t.table}</small></header>`;
+  for (const r of t.rows) {
+    const row = document.createElement("div");
+    row.className = "row" + (r.badges.length ? " key" : "");
+    row.dataset.col = r.name;
+    row.innerHTML =
+      r.badges.map(b => `<i class="badge ${b}">${b}</i>`).join("") +
+      `<span class="name">${r.name}</span>` +
+      (r.null ? `<span class="null">null</span>` : "") +
+      `<span class="type">${r.type}</span>`;
+    card.appendChild(row);
+  }
+  if (t.notes.length) {
+    const notes = document.createElement("div");
+    notes.className = "notes";
+    notes.innerHTML = t.notes.map(n => `<div>${n}</div>`).join("");
+    card.appendChild(notes);
+  }
+  board.appendChild(card);
+  card.style.left = `${t.column * (COL_W + GAP) + GAP}px`;
+  cards[t.table] = card;
+}
+
+// Measure each card once; the candidate layouts below only move them vertically.
+const info = {};
+for (const t of SCHEMA) {
+  const el = cards[t.table];
+  const rows = {};
+  for (const r of el.querySelectorAll(".row")) rows[r.dataset.col] = r.offsetTop + r.offsetHeight / 2;
+  info[t.table] = { h: el.offsetHeight, rows, column: t.column };
+}
+const ncols = Math.max(...SCHEMA.map(t => t.column)) + 1;
+board.style.width = `${ncols * (COL_W + GAP) + GAP}px`;
+const leftX = c => c * (COL_W + GAP) + GAP;
+const rightX = c => leftX(c) + COL_W;
+// Channel i is the vertical gap left of column i.
+const channelX = i => i * (COL_W + GAP) + GAP / 2;
+const LANE = 14, BUS_GAP = 12;
+
+const edges = [];
+for (const t of SCHEMA) for (const r of t.rows) {
+  if (r.fk && info[r.fk]) edges.push({ src: t.table, tgt: r.fk, srcCol: r.name });
+}
+
+function permutations(xs) {
+  if (xs.length <= 1) return [xs];
+  return xs.flatMap((x, i) => permutations([...xs.slice(0, i), ...xs.slice(i + 1)]).map(p => [x, ...p]));
+}
+function product(lists) {
+  return lists.reduce((acc, l) => acc.flatMap(a => l.map(x => [...a, x])), [[]]);
+}
+
+// Each edge as a list of route legs. Edges into the same table share a lane in each channel
+// (keyed by channel and target), so they merge into one line and one arrowhead.
+function plan(tops) {
+  let bus = 0;
+  return edges.map(e => {
+    const s = info[e.src], t = info[e.tgt];
+    const y1 = tops[e.src] + s.rows[e.srcCol];
+    const y2 = tops[e.tgt] + t.rows.id;
+    const sc = s.column, tc = t.column;
+    if (sc === tc) {
+      return { e, y1, y2, x0: leftX(sc), x9: leftX(tc), chans: [sc], key: `self:${e.tgt}` };
+    }
+    const left = tc < sc;
+    const x0 = left ? leftX(sc) : rightX(sc);
+    const x9 = left ? rightX(tc) : leftX(tc);
+    if (Math.abs(sc - tc) === 1) return { e, y1, y2, x0, x9, chans: [left ? sc : tc] };
+    // Non-adjacent: up the source's channel, along a bus above every card, down the
+    // target's channel.
+    return { e, y1, y2, x0, x9, chans: [left ? sc : sc + 1, left ? tc + 1 : tc], busY: -BUS_GAP * ++bus };
+  });
+}
+
+function groupsByChannel(planned) {
+  const groups = {};
+  for (const p of planned) for (const ch of p.chans) {
+    const key = p.key || `${ch}:${p.e.tgt}`;
+    (groups[ch] ||= []).includes(key) || groups[ch].push(key);
+  }
+  return groups;
+}
+
+function route(planned, laneOrder) {
+  const laneX = (ch, key) => {
+    const order = laneOrder[ch];
+    return channelX(ch) + (order.indexOf(key) - (order.length - 1) / 2) * LANE;
+  };
+  return planned.map(p => {
+    const xs = p.chans.map(ch => laneX(ch, p.key || `${ch}:${p.e.tgt}`));
+    const pts = p.busY === undefined
+      ? [[p.x0, p.y1], [xs[0], p.y1], [xs[0], p.y2], [p.x9, p.y2]]
+      : [[p.x0, p.y1], [xs[0], p.y1], [xs[0], p.busY], [xs[1], p.busY], [xs[1], p.y2], [p.x9, p.y2]];
+    return { tgt: p.e.tgt, pts };
+  });
+}
+
+function segments(pts) {
+  const out = [];
+  for (let i = 1; i < pts.length; i++) out.push([pts[i - 1], pts[i]]);
+  return out;
+}
+const between = (v, a, b) => v > Math.min(a, b) + 0.5 && v < Math.max(a, b) - 0.5;
+
+// Horizontal legs of different edges at (nearly) the same height that line up end to end
+// read as one line or a double-headed arrow, which is worse than a plain crossing, so they
+// dominate the score, then crossings between edges into different tables. Length breaks ties.
+function score(routes) {
+  let crossings = 0, collinear = 0, length = 0;
+  const segs = routes.map(r => segments(r.pts));
+  segs.forEach(ss => ss.forEach(([a, b]) => { length += Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]); }));
+  for (let i = 0; i < routes.length; i++) for (let j = i + 1; j < routes.length; j++) {
+    if (routes[i].tgt === routes[j].tgt) continue;
+    for (const [a, b] of segs[i]) for (const [c, d] of segs[j]) {
+      const h1 = a[1] === b[1], h2 = c[1] === d[1];
+      if (h1 && h2) {
+        const gap = Math.max(Math.min(a[0], b[0]), Math.min(c[0], d[0])) -
+          Math.min(Math.max(a[0], b[0]), Math.max(c[0], d[0]));
+        if (Math.abs(a[1] - c[1]) < 6 && gap < 2 * LANE) collinear++;
+        continue;
+      }
+      if (h1 === h2) continue;
+      const [h, v] = h1 ? [[a, b], [c, d]] : [[c, d], [a, b]];
+      if (between(h[0][1], v[0][1], v[1][1]) && between(v[0][0], h[0][0], h[1][0])) crossings++;
+    }
+  }
+  return collinear * 2e6 + crossings * 1e6 + length;
+}
+
+// Try every stacking order within each column, a small downward nudge per column (so
+// key rows in neighboring columns needn't line up), and every lane order in each channel.
+const columns = {};
+for (const t of SCHEMA) (columns[t.column] ||= []).push(t.table);
+const colKeys = Object.keys(columns);
+const NUDGES = [0, 40];
+let best = null;
+for (const [stacks, nudges] of product([
+  product(colKeys.map(c => permutations(columns[c]))),
+  product(colKeys.map(() => NUDGES)),
+])) {
+  const tops = {};
+  stacks.forEach((stack, i) => {
+    let y = nudges[i];
+    for (const table of stack) { tops[table] = y; y += info[table].h + V_GAP; }
+  });
+  const planned = plan(tops);
+  const groups = groupsByChannel(planned);
+  const chans = Object.keys(groups);
+  for (const orders of product(chans.map(ch => permutations(groups[ch])))) {
+    const laneOrder = Object.fromEntries(chans.map((ch, i) => [ch, orders[i]]));
+    const routes = route(planned, laneOrder);
+    const sc = score(routes);
+    if (!best || sc < best.score) best = { score: sc, tops, routes };
+  }
+}
+
+for (const [table, top] of Object.entries(best.tops)) cards[table].style.top = `${top}px`;
+const busCount = best.routes.filter(r => r.pts.length === 6).length;
+const shift = busCount * BUS_GAP + 8;
+board.style.marginTop = `${shift}px`;
+const bottom = Math.max(...SCHEMA.map(t => best.tops[t.table] + info[t.table].h));
+board.style.height = `${bottom + 10}px`;
+const paths = best.routes.map(r =>
+  `<path class="edge" d="M${r.pts.map(p => p.join(",")).join(" L")}" marker-end="url(#arrow)"/>`
+).join("");
+svg.innerHTML =
+  `<defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">` +
+  `<path d="M0,0 L10,5 L0,10 z" fill="#8b93a3"/></marker></defs>` + paths;
+console.log("crossings", Math.floor(best.score / 1e6));
+</script>
+</body>
+</html>

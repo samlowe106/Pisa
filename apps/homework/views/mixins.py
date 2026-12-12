@@ -1,8 +1,8 @@
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from django.contrib.auth.mixins import UserPassesTestMixin
 
-from ..models import Course
+from ..models import Enrollment, Role
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -27,7 +27,10 @@ class InstructorAnywhereMixin(UserPassesTestMixin):
 
     def test_func(self):
         user = self.request.user
-        return bool(user.is_staff) or Course.objects.filter(instructors=user).exists()
+        return (
+            bool(user.is_staff)
+            or Enrollment.objects.filter(user=user, role=Role.INSTRUCTOR).exists()
+        )
 
 
 class ResolvedObjectMixin:
@@ -48,38 +51,50 @@ class ResolvedObjectMixin:
 
 
 class FormsetMixin:
-    """Manage one related inline formset alongside the main form on a Create/Update view.
+    """Manage related inline formsets alongside the main form on a Create/Update view.
 
-    Set ``formset_class`` and ``formset_context_name``. The formset is built bound to POST
-    data or to the object instance, exposed in the template context, and saved against the
-    just-saved object when both it and the main form validate. Views that need to stamp
+    ``formset_classes`` maps each formset's template context name to its class. Each is built
+    bound to POST data or to the object instance (with extra constructor kwargs from
+    ``get_formset_kwargs``), exposed in the template context, and saved against the
+    just-saved object when the main form and every formset validate. Views that need to stamp
     fields on the new instance (e.g. ``form.instance.created_by``) set them in their own
     ``form_valid`` before calling ``super().form_valid(form)``.
     """
 
-    formset_class: type[BaseInlineFormSet[Any, Any, Any]] | None = None
-    formset_context_name = "formset"
+    formset_classes: ClassVar[dict[str, type[BaseInlineFormSet[Any, Any, Any]]]] = {}
 
     # Not return-typed: FormsetMixin is a bare mixin (no base class), always combined with a
     # real View subclass at actual usage sites. `self.request`/`self.form_invalid`/
     # `super().get_context_data(...)`/`super().form_valid(...)` only resolve at runtime via
     # that combination, which mypy can't see from this file alone.
-    def get_formset(self):
-        instance = getattr(self, "object", None)
-        if self.request.method == "POST":
-            return self.formset_class(self.request.POST, instance=instance)
-        return self.formset_class(instance=instance)
+    def get_formset_kwargs(self, name):  # noqa: ARG002 (hook for subclasses)
+        return {}
+
+    def get_formsets(self):
+        # Cached so the formsets validated in form_valid are the ones form_invalid renders.
+        if getattr(self, "_formsets", None) is None:
+            instance = getattr(self, "object", None)
+            data = self.request.POST if self.request.method == "POST" else None
+            self._formsets = {
+                name: formset_class(
+                    data, instance=instance, **self.get_formset_kwargs(name)
+                )
+                for name, formset_class in self.formset_classes.items()
+            }
+        return self._formsets
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
-        context.setdefault(self.formset_context_name, self.get_formset())
+        for name, formset in self.get_formsets().items():
+            context.setdefault(name, formset)
         return context
 
     def form_valid(self, form):
-        formset = self.get_formset()
-        if not formset.is_valid():
+        formsets = self.get_formsets().values()
+        if not all(formset.is_valid() for formset in formsets):
             return self.form_invalid(form)
         self.object = form.save()
-        formset.instance = self.object
-        formset.save()
+        for formset in formsets:
+            formset.instance = self.object
+            formset.save()
         return super().form_valid(form)

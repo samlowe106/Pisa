@@ -27,7 +27,7 @@ from django.conf import settings
 from django.core.cache import cache
 
 from . import lean_lsp, sandbox
-from .models import Problem, ProblemBlock
+from .models import STAFF_ROLES, Problem, ProblemBlock, Role
 
 logger = logging.getLogger(__name__)
 
@@ -391,32 +391,23 @@ class LeanLSPConsumer(AsyncWebsocketConsumer):
         except Problem.DoesNotExist:
             return None
 
-        course = problem.assignment.course
-        is_course_staff = (
-            course.instructors.filter(pk=user.pk).exists()
-            or course.tas.filter(pk=user.pk).exists()
-        )
-        allowed = (
-            user.is_staff
-            or is_course_staff
-            or (
-                problem.assignment.is_published
-                and course.students.filter(pk=user.pk).exists()
-            )
+        role = problem.assignment.course.role_of(user)
+        allowed = role in ("admin", *STAFF_ROLES) or (
+            problem.assignment.is_published and role == Role.STUDENT
         )
         if not allowed:
             return None
 
         blocks = list(problem.blocks.order_by("order"))
         editable = [
-            b for b in blocks if b.block_type == ProblemBlock.BLOCK_TYPE_EDITABLE_CODE
+            b for b in blocks if b.block_type == ProblemBlock.BlockType.EDITABLE_CODE
         ]
         if len(editable) != 1:
             return {"unsupported": True}
         editable_block = editable[0]
 
         prefix = ""
-        for source_file in problem.assignment.source_files.order_by("pk"):
+        for source_file in problem.source_files.order_by("pk"):
             if source_file.content:
                 prefix += source_file.content + "\n\n"
 
@@ -426,7 +417,7 @@ class LeanLSPConsumer(AsyncWebsocketConsumer):
             if block.pk == editable_block.pk:
                 seen_editable = True
                 continue
-            if block.block_type == ProblemBlock.BLOCK_TYPE_FIXED_CODE and block.content:
+            if block.block_type == ProblemBlock.BlockType.FIXED_CODE and block.content:
                 if seen_editable:
                     suffix_parts.append(block.content + "\n\n")
                 else:

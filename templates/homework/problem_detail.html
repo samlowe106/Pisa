@@ -15,12 +15,14 @@
     <a class="button secondary" href="{% url 'homework:problem_update' course_slug=problem.assignment.course.slug assignment_slug=problem.assignment.slug number=number %}">Edit problem</a>
     {% endif %}
 </c-page-header>
-<c-card heading="Statement">
-    <p>{{ problem.statement|linebreaks }}</p>
-</c-card>
 <c-card heading="Problem Content">
+    {% for block in intro_blocks %}
+    <div class="field">
+        <p>{{ block.content|linebreaks }}</p>
+    </div>
+    {% endfor %}
     <c-source-files :source_files="source_files" />
-    {% for block in problem.blocks.all %}
+    {% for block in body_blocks %}
         {% if block.block_type == 'text' %}
         <div class="field">
             <p>{{ block.content|linebreaks }}</p>

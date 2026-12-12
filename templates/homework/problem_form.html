@@ -26,6 +26,25 @@
         </c-card>
         {% endfor %}
 
+        <h3>Source files</h3>
+        <p class="meta">Every attached file is compiled into submissions. Untick “Visible to students” to keep a file's contents hidden on this problem.</p>
+        {% for warning in visibility_warnings %}
+        <p class="meta" role="alert">“{{ warning.file.title }}” is hidden here but visible on {{ warning.problem }}, so students can still read it there.</p>
+        {% endfor %}
+        {{ source_file_formset.management_form }}
+        {{ source_file_formset.non_form_errors }}
+        {% for file_form in source_file_formset %}
+        <c-card class="card-spaced">
+            {% if source_file_formset.can_delete and file_form.instance.pk %}
+            <div class="field">
+                {{ file_form.DELETE }}
+                <label for="{{ file_form.DELETE.id_for_label }}">Detach this file</label>
+            </div>
+            {% endif %}
+            <c-form-fields :form="file_form" exclude="DELETE" />
+        </c-card>
+        {% endfor %}
+
         <button class="button" type="submit">Save problem</button>
     </form>
 </c-card>

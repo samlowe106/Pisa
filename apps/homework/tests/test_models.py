@@ -3,15 +3,20 @@ the visibility query helpers. Pure DB logic, no Lean."""
 
 from datetime import timedelta
 
+from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
+from django.db import IntegrityError, transaction
 from django.test import TestCase
 from django.utils import timezone
 
 from apps.homework.models import (
     Assignment,
     Course,
+    Enrollment,
     LeanSourceFile,
     Problem,
+    ProblemSourceFile,
+    Role,
     Submission,
     validate_assignment_slug,
     validate_course_slug,
@@ -31,6 +36,8 @@ from apps.homework.selectors import (
 from apps.homework.thumbnails import available_thumbnail_presets
 
 from .utils import make_role_matrix
+
+User = get_user_model()
 
 
 class SlugValidatorTests(TestCase):
@@ -153,7 +160,7 @@ class RenewCourseTests(TestCase):
     def setUp(self):
         self.m = make_role_matrix()
         self.course = self.m["course"]
-        self.course.scoring_method = Course.SCORING_SUPERSCORE
+        self.course.scoring_method = Course.Scoring.SUPERSCORE
         self.course.grade_a_min = 88
         self.course.save()
 
@@ -166,15 +173,16 @@ class RenewCourseTests(TestCase):
         self.assignment = self.m["assignment"]
         self.assignment.due_date = timezone.now() + timedelta(days=7)
         self.assignment.save()
-        self.assignment.source_files.add(self.source)
         self.problem = self.m["problem"]
-        self.problem.visible_source_files.add(self.source)
+        ProblemSourceFile.objects.create(
+            problem=self.problem, file=self.source, visible=False
+        )
         # A student submission that must NOT be carried into the renewed offering.
         Submission.objects.create(
             problem=self.problem,
             user=self.m["student"],
             code="x",
-            status=Submission.STATUS_PASSED,
+            status=Submission.Status.PASSED,
         )
         self.new = renew_course(
             self.course,
@@ -190,7 +198,7 @@ class RenewCourseTests(TestCase):
         self.assertEqual(self.new.term, "Fall 2026")
         self.assertEqual(self.new.section, "002")
         # Settings carried over.
-        self.assertEqual(self.new.scoring_method, Course.SCORING_SUPERSCORE)
+        self.assertEqual(self.new.scoring_method, Course.Scoring.SUPERSCORE)
         self.assertEqual(self.new.grade_a_min, 88)
 
     def test_staff_carried_students_and_submissions_not(self):
@@ -204,10 +212,10 @@ class RenewCourseTests(TestCase):
     def test_content_cloned_with_due_dates_cleared(self):
         new_assignment = self.new.assignments.get(slug="hw1")
         self.assertIsNone(new_assignment.due_date)  # fresh term
-        self.assertIn(self.source, new_assignment.source_files.all())
         new_problem = new_assignment.problems.get()
         self.assertNotEqual(new_problem.pk, self.problem.pk)
-        self.assertIn(self.source, new_problem.visible_source_files.all())
+        link = new_problem.source_file_links.get()
+        self.assertEqual((link.file, link.visible), (self.source, False))
         # Blocks deep-copied.
         self.assertEqual(new_problem.blocks.count(), self.problem.blocks.count())
         self.assertEqual(
@@ -393,3 +401,76 @@ class StrAndHelperCoverageTests(TestCase):
         presets = available_thumbnail_presets()
         self.assertTrue(presets)
         self.assertIn("key", presets[0])
+
+
+class SchemaConstraintTests(TestCase):
+    def setUp(self):
+        self.course = Course.objects.create(title="C", slug="c")
+        self.assignment = Assignment.objects.create(
+            course=self.course, title="A", slug="a"
+        )
+
+    def test_grade_cutoffs_must_descend(self):
+        for cutoffs in ((90, 90, 70, 60), (101, 80, 70, 60), (90, 80, 60, 70)):
+            a, b, c, d = cutoffs
+            with (
+                self.subTest(cutoffs=cutoffs),
+                self.assertRaises(IntegrityError),
+                transaction.atomic(),
+            ):
+                Course.objects.create(
+                    title="Bad",
+                    slug=f"bad-{a}-{b}-{c}-{d}",
+                    grade_a_min=a,
+                    grade_b_min=b,
+                    grade_c_min=c,
+                    grade_d_min=d,
+                )
+
+    def test_problem_points_must_be_positive(self):
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            Problem.objects.create(assignment=self.assignment, points=0)
+
+    def test_deleting_author_keeps_their_source_files(self):
+        author = User.objects.create_user("author")
+        source = LeanSourceFile.objects.create(
+            title="Lib", slug="lib", created_by=author
+        )
+        author.delete()
+        source.refresh_from_db()
+        self.assertIsNone(source.created_by)
+
+
+class EnrollmentTests(TestCase):
+    def setUp(self):
+        self.course = Course.objects.create(title="C", slug="c")
+        self.alice = User.objects.create_user("alice")
+        self.bob = User.objects.create_user("bob")
+
+    def test_one_role_per_course(self):
+        Enrollment.objects.create(course=self.course, user=self.alice, role=Role.TA)
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            Enrollment.objects.create(
+                course=self.course, user=self.alice, role=Role.STUDENT
+            )
+
+    def test_enroll_replaces_existing_role(self):
+        self.course.enroll(self.alice, Role.STUDENT)
+        self.course.enroll(self.alice, Role.TA)
+        self.assertEqual(self.course.role_of(self.alice), Role.TA)
+        self.assertEqual(list(self.course.students), [])
+        self.assertEqual(list(self.course.tas), [self.alice])
+
+    def test_set_role_members_moves_and_drops(self):
+        self.course.enroll(self.alice, Role.STUDENT)
+        self.course.enroll(self.bob, Role.STUDENT)
+        self.course.set_role_members(Role.TA, [self.alice])
+        self.course.set_role_members(Role.STUDENT, [])
+        self.assertEqual(self.course.role_of(self.alice), Role.TA)
+        self.assertIsNone(self.course.role_of(self.bob))
+
+    def test_staff_checks_follow_role(self):
+        self.course.enroll(self.alice, Role.TA)
+        self.assertTrue(self.course.is_course_staff(self.alice))
+        self.assertFalse(self.course.is_instructor(self.alice))
+        self.assertFalse(self.course.is_course_staff(self.bob))

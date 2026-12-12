@@ -14,7 +14,7 @@ from apps.homework.forms import (
     CourseRenewForm,
     ProblemForm,
 )
-from apps.homework.models import Course
+from apps.homework.models import Course, Problem, Role
 
 User = get_user_model()
 
@@ -24,7 +24,7 @@ def _course_data(**overrides):
         "title": "Course",
         "slug": "a-course",
         "description": "",
-        "scoring_method": Course.SCORING_BEST,
+        "scoring_method": Course.Scoring.BEST,
         "grade_a_min": 90,
         "grade_b_min": 80,
         "grade_c_min": 70,
@@ -54,6 +54,11 @@ class CourseFormTests(TestCase):
         self.assertFalse(form.is_valid())
         self.assertTrue(any("strictly descend" in e for e in form.non_field_errors()))
 
+    def test_grade_a_cutoff_is_at_most_100(self):
+        form = CourseForm(data=_course_data(grade_a_min=101), user=self.admin)
+        self.assertFalse(form.is_valid())
+        self.assertIn("grade_a_min", form.errors)
+
     def test_roster_resolves_known_emails(self):
         form = CourseForm(
             data=_course_data(students="alice@example.com, bob@example.com"),
@@ -75,6 +80,17 @@ class CourseFormTests(TestCase):
             user=self.admin,
         )
         self.assertFalse(form.is_valid())
+
+    def test_non_admin_cannot_demote_an_instructor(self):
+        course = Course.objects.create(title="C", slug="c")
+        course.enroll(self.alice, Role.INSTRUCTOR)
+        form = CourseForm(
+            data=_course_data(slug="c", tas="alice@example.com"),
+            instance=course,
+            user=self.bob,
+        )
+        self.assertFalse(form.is_valid())
+        self.assertIn("tas", form.errors)
 
     def test_instructors_field_is_admin_only(self):
         instructor = User.objects.create_user("instr")
@@ -132,6 +148,19 @@ class ProblemFormTests(TestCase):
 
     def test_minimal_problem_is_valid(self):
         self.assertTrue(ProblemForm(data={"points": 1, "order": 0}).is_valid())
+
+    def test_allowed_axioms_round_trips_through_comma_text(self):
+        form = ProblemForm(
+            data={"points": 1, "order": 0, "allowed_axioms": " Foo.ax, ,Bar.ax "}
+        )
+        self.assertTrue(form.is_valid(), form.errors)
+        self.assertEqual(form.cleaned_data["allowed_axioms"], ["Foo.ax", "Bar.ax"])
+        self.assertEqual(
+            ProblemForm(instance=Problem(allowed_axioms=["Foo.ax", "Bar.ax"]))[
+                "allowed_axioms"
+            ].value(),
+            "Foo.ax, Bar.ax",
+        )
 
 
 class CourseFormThumbnailAndDedupTests(TestCase):

@@ -285,7 +285,7 @@ class LeanSocketAccessTests(TransactionTestCase):
         problem = Problem.objects.create(assignment=draft, title="D1", points=1)
         ProblemBlock.objects.create(
             problem=problem,
-            block_type=ProblemBlock.BLOCK_TYPE_EDITABLE_CODE,
+            block_type=ProblemBlock.BlockType.EDITABLE_CODE,
             content="",
             order=0,
         )
@@ -345,13 +345,13 @@ class LeanLSPMessageRewriteTests(TransactionTestCase):
         )
         ProblemBlock.objects.create(
             problem=problem,
-            block_type=ProblemBlock.BLOCK_TYPE_FIXED_CODE,
+            block_type=ProblemBlock.BlockType.FIXED_CODE,
             content="line_a\nline_b\nline_c\n",
             order=0,
         )
         ProblemBlock.objects.create(
             problem=problem,
-            block_type=ProblemBlock.BLOCK_TYPE_EDITABLE_CODE,
+            block_type=ProblemBlock.BlockType.EDITABLE_CODE,
             content="",
             order=1,
         )
@@ -476,13 +476,13 @@ class LeanLSPConnectErrorTests(TransactionTestCase):
             )
             ProblemBlock.objects.create(
                 problem=problem,
-                block_type=ProblemBlock.BLOCK_TYPE_EDITABLE_CODE,
+                block_type=ProblemBlock.BlockType.EDITABLE_CODE,
                 content="",
                 order=0,
             )
             ProblemBlock.objects.create(
                 problem=problem,
-                block_type=ProblemBlock.BLOCK_TYPE_EDITABLE_CODE,
+                block_type=ProblemBlock.BlockType.EDITABLE_CODE,
                 content="",
                 order=1,
             )

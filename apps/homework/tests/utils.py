@@ -7,7 +7,7 @@ import unittest
 from django.contrib.auth import get_user_model
 
 from apps.homework.lean_runner import get_lean_executable
-from apps.homework.models import Assignment, Course, Problem, ProblemBlock
+from apps.homework.models import Assignment, Course, Problem, ProblemBlock, Role
 
 User = get_user_model()
 
@@ -101,9 +101,9 @@ def make_role_matrix():
     outsider = user("t_outsider")
 
     course = Course.objects.create(title="Test Course", slug="test-course")
-    course.instructors.add(instructor)
-    course.tas.add(ta)
-    course.students.add(student)
+    course.enroll(instructor, Role.INSTRUCTOR)
+    course.enroll(ta, Role.TA)
+    course.enroll(student, Role.STUDENT)
 
     assignment = Assignment.objects.create(
         course=course,
@@ -115,7 +115,7 @@ def make_role_matrix():
     problem = Problem.objects.create(assignment=assignment, title="P1", points=1)
     ProblemBlock.objects.create(
         problem=problem,
-        block_type=ProblemBlock.BLOCK_TYPE_EDITABLE_CODE,
+        block_type=ProblemBlock.BlockType.EDITABLE_CODE,
         content="example : True := trivial\n",
         order=0,
     )

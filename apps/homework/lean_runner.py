@@ -156,9 +156,9 @@ def assemble_lean_submission_source(
     (so policy checks scan student code, not the instructor's prefix). Returns
     ``(full_code, student_code, error)``."""
     editable_blocks = list(
-        problem.blocks.filter(
-            block_type=ProblemBlock.BLOCK_TYPE_EDITABLE_CODE
-        ).order_by("order")
+        problem.blocks.filter(block_type=ProblemBlock.BlockType.EDITABLE_CODE).order_by(
+            "order"
+        )
     )
     submitted_editables = {}
 
@@ -173,16 +173,16 @@ def assemble_lean_submission_source(
 
     if editable_blocks:
         full_code = ""
-        for source_file in problem.assignment.source_files.order_by("pk"):
+        for source_file in problem.source_files.order_by("pk"):
             if source_file.content:
                 full_code += source_file.content + "\n\n"
 
         student_code = ""
         for block in problem.blocks.order_by("order"):
-            if block.block_type == ProblemBlock.BLOCK_TYPE_FIXED_CODE:
+            if block.block_type == ProblemBlock.BlockType.FIXED_CODE:
                 if block.content:
                     full_code += block.content + "\n\n"
-            elif block.block_type == ProblemBlock.BLOCK_TYPE_EDITABLE_CODE:
+            elif block.block_type == ProblemBlock.BlockType.EDITABLE_CODE:
                 editable = submitted_editables.get(block.pk, "")
                 full_code += editable + "\n\n"
                 student_code += editable + "\n\n"
@@ -278,7 +278,7 @@ def _reject_required_code(problem: Problem, code: str) -> tuple[str, str] | None
     """Failure result if the submission is missing ``problem.required_code``, else ``None``."""
     if problem.required_code and problem.required_code.strip() not in code:
         return (
-            Submission.STATUS_FAILED,
+            Submission.Status.FAILED,
             "Your submission does not include the required code snippet.",
         )
     return None
@@ -304,7 +304,7 @@ def _reject_disallowed_constructs(
     )
     listed = "\n".join(f"  • {rule.id}: {rule.reason}" for rule in hits)
     return (
-        Submission.STATUS_FAILED,
+        Submission.Status.FAILED,
         "Your submission uses constructs that aren't allowed here:\n" + listed,
     )
 
@@ -329,7 +329,7 @@ def _interpret_run_failure(
     ``returncode``)."""
     if result.get("missing"):
         return (
-            Submission.STATUS_ERROR,
+            Submission.Status.ERROR,
             "Lean executable not found. Install Lean on the server or configure a Lean runtime.",
         )
     if result.get("sandbox_error"):
@@ -342,7 +342,7 @@ def _interpret_run_failure(
             detail = (result["stderr"] or result["stdout"]).strip()
             if detail:
                 msg += "\n" + detail
-        return (Submission.STATUS_ERROR, msg)
+        return (Submission.Status.ERROR, msg)
     if result.get("timeout"):
         out = sanitize_lean_output(result["stdout"], keep_internal=keep_internal)
         err = sanitize_lean_output(result["stderr"], keep_internal=keep_internal)
@@ -350,7 +350,7 @@ def _interpret_run_failure(
         msg = "Lean execution timed out."
         if combined:
             msg += "\nPartial output:\n" + combined
-        return (Submission.STATUS_ERROR, msg)
+        return (Submission.Status.ERROR, msg)
     return None
 
 
@@ -361,13 +361,11 @@ def _reject_forbidden_axioms(
     ``None``. A no-op when the problem declares no ``axiom_target``."""
     if not problem.axiom_target:
         return None
-    allowed_axioms = frozenset(
-        name.strip() for name in problem.allowed_axioms.split(",") if name.strip()
-    )
+    allowed_axioms = frozenset(problem.allowed_axioms or [])
     bad = lean_policy.forbidden_axioms(result["stdout"], allowed=allowed_axioms)
     if bad is None:
         return (
-            Submission.STATUS_FAILED,
+            Submission.Status.FAILED,
             (
                 f"Could not verify the axioms of '{problem.axiom_target}'. "
                 "Check that this declaration exists in the submission."
@@ -383,11 +381,11 @@ def _reject_forbidden_axioms(
     )
     if "sorryAx" in bad:
         return (
-            Submission.STATUS_FAILED,
+            Submission.Status.FAILED,
             "Your proof is incomplete: it relies on `sorry`.",
         )
     return (
-        Submission.STATUS_FAILED,
+        Submission.Status.FAILED,
         "Your proof depends on disallowed axioms: " + ", ".join(sorted(bad)),
     )
 
@@ -421,14 +419,14 @@ def grade_lean_submission(
         if rejection is not None:
             return rejection
         return (
-            Submission.STATUS_PASSED,
+            Submission.Status.PASSED,
             sanitize_lean_output(
                 result["stdout"] or "Lean ran with no errors :)",
                 keep_internal=keep_internal,
             ),
         )
     return (
-        Submission.STATUS_FAILED,
+        Submission.Status.FAILED,
         sanitize_lean_output(
             result["stderr"]
             or result["stdout"]

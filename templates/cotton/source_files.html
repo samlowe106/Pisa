@@ -1,7 +1,7 @@
 <c-vars :source_files="None" />
 {% if source_files %}
 <div class="field">
-    <label>Imported Lean source files</label>
+    <label>Lean source files</label>
     {% for source_file in source_files %}
     <div class="disclosure collapsed">
         <button type="button" class="disclosure-summary" aria-expanded="false" aria-controls="imported-source-{{ source_file.pk }}">

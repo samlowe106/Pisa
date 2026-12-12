@@ -1,5 +1,6 @@
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
+from django.contrib import messages
 from django.contrib.auth.mixins import LoginRequiredMixin
 
 # View.as_view() reads cls.dispatch.__annotations__ at class-definition time (to copy them
@@ -8,15 +9,17 @@ from django.contrib.auth.mixins import LoginRequiredMixin
 # TYPE_CHECKING-only, or that resolution raises NameError at import time.
 from django.http import HttpResponseBase  # noqa: TC002
 from django.shortcuts import get_object_or_404, redirect
+from django.template.defaultfilters import pluralize
 from django.views.generic import (
     CreateView,
     DetailView,
     ListView,
     UpdateView,
+    View,
 )
 
-from ..forms import AssignmentForm
-from ..models import Assignment, LeanSourceFile
+from ..forms import AssignmentForm, AttachSourceFileForm
+from ..models import Assignment, LeanSourceFile, ProblemSourceFile, Role
 from ..selectors import (
     accessible_assignments,
     editable_assignments,
@@ -29,6 +32,12 @@ from .problems import ProblemFormSet
 if TYPE_CHECKING:
     from django.db.models import QuerySet
     from django.http import HttpResponse
+
+
+# Not return-typed: request.user is `User | AnonymousUser` to django-stubs (see
+# LeanSourceFileListView.get_queryset), which the created_by lookup won't accept.
+def _own_source_files(user):
+    return LeanSourceFile.objects.filter(created_by=user)
 
 
 def _assignment_by_slug(assignment_queryset, kwargs) -> Assignment:
@@ -57,7 +66,9 @@ class AssignmentListView(LoginRequiredMixin, ListView):
     def get_queryset(self):
         return (
             Assignment.objects.filter(
-                is_published=True, course__students=self.request.user
+                is_published=True,
+                course__enrollments__user=self.request.user,
+                course__enrollments__role=Role.STUDENT,
             )
             .select_related("course")
             .order_by("-created_at")
@@ -81,17 +92,18 @@ class AssignmentDetailView(LoginRequiredMixin, ResolvedObjectMixin, DetailView):
         course = self.object.course
         user = self.request.user
         context["can_edit"] = course.is_instructor(user)
-        if course.is_course_staff(user):
-            # Course staff (incl. TAs) see every imported file.
-            context["source_files"] = self.object.source_files.order_by("pk")
-        else:
-            # Students see files marked visible on at least one of the assignment's problems.
-            context["source_files"] = (
-                LeanSourceFile.objects.filter(
-                    visible_in_problems__assignment=self.object
-                )
-                .distinct()
-                .order_by("pk")
+        # Course staff (incl. TAs) see every attached file; students see files visible on
+        # at least one of the assignment's problems. One filter() call, so both conditions
+        # apply to the same link row.
+        link_filter = {"problem_links__problem__assignment": self.object}
+        if not course.is_course_staff(user):
+            link_filter["problem_links__visible"] = True
+        context["source_files"] = (
+            LeanSourceFile.objects.filter(**link_filter).distinct().order_by("pk")
+        )
+        if context["can_edit"]:
+            context["attach_form"] = AttachSourceFileForm(
+                file_queryset=_own_source_files(user)
             )
         # Load CodeMirror so imported source files are syntax-highlighted (base.html).
         context["use_codemirror"] = True
@@ -104,17 +116,13 @@ class AssignmentCreateView(LoginRequiredMixin, FormsetMixin, CreateView):
     model = Assignment
     form_class = AssignmentForm
     template_name = "homework/assignment_form.html"
-    formset_class = ProblemFormSet
-    formset_context_name = "problem_formset"
+    formset_classes: ClassVar = {"problem_formset": ProblemFormSet}
 
-    # Not return-typed: the direct `.filter(created_by=self.request.user)` below hits the
-    # same User | AnonymousUser gap noted on LeanSourceFileListView.get_queryset.
+    # Not return-typed: form.fields["course"] is the base Field type per django-stubs, so
+    # setting .queryset needs a cast, more ceremony than the annotation is worth.
     def get_form(self, form_class=None):
         form = super().get_form(form_class)
         form.fields["course"].queryset = editable_courses(self.request.user)
-        form.fields["source_files"].queryset = LeanSourceFile.objects.filter(
-            created_by=self.request.user
-        )
         return form
 
     def get_initial(self) -> dict:
@@ -142,8 +150,7 @@ class AssignmentUpdateView(
     model = Assignment
     form_class = AssignmentForm
     template_name = "homework/assignment_form.html"
-    formset_class = ProblemFormSet
-    formset_context_name = "problem_formset"
+    formset_classes: ClassVar = {"problem_formset": ProblemFormSet}
     object_resolver = staticmethod(_assignment_by_slug)
 
     def get_queryset(self) -> QuerySet:
@@ -153,10 +160,47 @@ class AssignmentUpdateView(
     def get_form(self, form_class=None):
         form = super().get_form(form_class)
         form.fields["course"].queryset = editable_courses(self.request.user)
-        form.fields["source_files"].queryset = LeanSourceFile.objects.filter(
-            created_by=self.request.user
-        )
         return form
 
     def get_success_url(self) -> str:
         return self.object.get_absolute_url()
+
+
+class AssignmentAttachSourceFileView(LoginRequiredMixin, View):
+    """Attach one of the editor's library files to every problem in an assignment. Problems
+    that already have the file keep their current visibility."""
+
+    def post(self, request, course_slug: str, assignment_slug: str) -> HttpResponse:
+        assignment = _assignment_by_slug(
+            editable_assignments(request.user),
+            {"course_slug": course_slug, "assignment_slug": assignment_slug},
+        )
+        form = AttachSourceFileForm(
+            request.POST,
+            file_queryset=_own_source_files(request.user),
+        )
+        if not form.is_valid():
+            messages.error(request, "Choose one of your source files to attach.")
+            return redirect(assignment.get_absolute_url())
+        source_file = form.cleaned_data["file"]
+        existing = set(
+            ProblemSourceFile.objects.filter(
+                problem__assignment=assignment, file=source_file
+            ).values_list("problem_id", flat=True)
+        )
+        new_links = [
+            ProblemSourceFile(
+                problem=problem,
+                file=source_file,
+                visible=form.cleaned_data["visible"],
+            )
+            for problem in assignment.problems.all()
+            if problem.pk not in existing
+        ]
+        ProblemSourceFile.objects.bulk_create(new_links)
+        messages.success(
+            request,
+            f"Attached “{source_file.title}” to {len(new_links)} "
+            f"problem{pluralize(len(new_links))}.",
+        )
+        return redirect(assignment.get_absolute_url())

@@ -1,5 +1,4 @@
-from .models import Course
-from .selectors import is_student_anywhere
+from .models import STAFF_ROLES, Enrollment, Role
 
 
 def roles(request) -> dict[str, bool]:
@@ -15,15 +14,14 @@ def roles(request) -> dict[str, bool]:
     if not user.is_authenticated:
         return {}
     is_admin = bool(user.is_staff)
-    is_instructor_anywhere = (
-        is_admin or Course.objects.filter(instructors=user).exists()
+    roles_held = set(
+        Enrollment.objects.filter(user=user).values_list("role", flat=True).distinct()
     )
-    is_course_staff_anywhere = (
-        is_instructor_anywhere or Course.objects.filter(tas=user).exists()
-    )
+    is_instructor_anywhere = is_admin or Role.INSTRUCTOR in roles_held
+    is_course_staff_anywhere = is_admin or bool(roles_held & set(STAFF_ROLES))
     return {
         "is_site_admin": is_admin,
         "is_instructor_anywhere": is_instructor_anywhere,
         "is_course_staff_anywhere": is_course_staff_anywhere,
-        "is_student_anywhere": is_student_anywhere(user),
+        "is_student_anywhere": Role.STUDENT in roles_held,
     }

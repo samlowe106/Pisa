@@ -1,3 +1,5 @@
+from typing import TYPE_CHECKING
+
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from django.db import models
@@ -5,6 +7,9 @@ from django.templatetags.static import static
 from django.urls import reverse
 
 from .thumbnails import THUMBNAIL_PRESET_DIR, _thumbnail_preset_attribution
+
+if TYPE_CHECKING:
+    from django.db.models import QuerySet
 
 User = get_user_model()
 
@@ -31,34 +36,47 @@ def validate_assignment_slug(value: str) -> None:
         raise ValidationError(f"'{value}' is a reserved slug; please choose another.")
 
 
+# Module-level rather than nested so each model's Meta.constraints can reference them.
+class CourseScoring(models.TextChoices):
+    BEST = "best", "Best attempt"
+    RECENT = "recent", "Most recent submission"
+    SUPERSCORE = "superscore", "Superscored"
+
+
+class BlockType(models.TextChoices):
+    TEXT = "text", "Plain Text"
+    FIXED_CODE = "fixed_code", "Fixed Code"
+    EDITABLE_CODE = "editable_code", "Editable Code"
+
+
+class SubmissionStatus(models.TextChoices):
+    PENDING = "pending", "Pending"
+    PASSED = "passed", "Passed"
+    FAILED = "failed", "Failed"
+    ERROR = "error", "Error"
+
+
+class Role(models.TextChoices):
+    INSTRUCTOR = "instructor", "Instructor"
+    TA = "ta", "Teaching assistant"
+    STUDENT = "student", "Student"
+
+
+STAFF_ROLES = (Role.INSTRUCTOR, Role.TA)
+
+
 class Course(models.Model):
-    SCORING_BEST = "best"
-    SCORING_RECENT = "recent"
-    SCORING_SUPERSCORE = "superscore"
-    SCORING_CHOICES = [
-        (SCORING_BEST, "Best attempt"),
-        (SCORING_RECENT, "Most recent submission"),
-        (SCORING_SUPERSCORE, "Superscored"),
-    ]
+    Scoring = CourseScoring
 
     title = models.CharField(max_length=255)
     slug = models.SlugField(
         max_length=100, unique=True, validators=[validate_course_slug]
     )
     description = models.TextField(blank=True)
-    instructors: models.ManyToManyField = models.ManyToManyField(
-        User, related_name="courses_instructing", blank=True
-    )
-    tas: models.ManyToManyField = models.ManyToManyField(
-        User, related_name="courses_assisting", blank=True
-    )
-    students: models.ManyToManyField = models.ManyToManyField(
-        User, related_name="courses_enrolled", blank=True
-    )
     scoring_method = models.CharField(
         max_length=20,
-        choices=SCORING_CHOICES,
-        default=SCORING_BEST,
+        choices=CourseScoring,
+        default=CourseScoring.BEST,
         help_text="How each student's score on a problem is derived from their submissions.",
     )
     # Thumbnail: an uploaded image, or the filename of a site-provided preset (see below).
@@ -90,6 +108,20 @@ class Course(models.Model):
 
     class Meta:
         ordering = ["-created_at"]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(scoring_method__in=CourseScoring.values),
+                name="course_scoring_method_valid",
+            ),
+            # Mirrors CourseForm.clean(); PositiveSmallIntegerField already covers >= 0.
+            models.CheckConstraint(
+                condition=models.Q(grade_a_min__lte=100)
+                & models.Q(grade_a_min__gt=models.F("grade_b_min"))
+                & models.Q(grade_b_min__gt=models.F("grade_c_min"))
+                & models.Q(grade_c_min__gt=models.F("grade_d_min")),
+                name="course_grade_cutoffs_descend",
+            ),
+        ]
 
     def __str__(self) -> str:
         return self.title
@@ -142,41 +174,96 @@ class Course(models.Model):
     def is_instructor(self, user) -> bool:
         """Edit access: a site admin or one of this course's instructors. Instructors can
         edit content, export grades, and manage TAs/students."""
-        return bool(user.is_staff) or self.instructors.filter(pk=user.pk).exists()
+        return bool(user.is_staff) or self.role_of(user) == Role.INSTRUCTOR
 
     def is_course_staff(self, user) -> bool:
         """Staff-side *view* access (grades, drafts, all source files): admin, instructor,
         or TA. TAs get this but cannot edit or export."""
-        return self.is_instructor(user) or self.tas.filter(pk=user.pk).exists()
+        return bool(user.is_staff) or self.role_of(user) in STAFF_ROLES
 
     def can_manage_instructors(self, user) -> bool:
         """Only site admins add or remove instructors."""
         return bool(user.is_staff)
 
     def role_of(self, user) -> str | None:
-        """The user's effective role label, or None: for display only."""
+        """The user's role label ("admin" for site admins), or None if not enrolled."""
         if user.is_staff:
             return "admin"
-        if self.instructors.filter(pk=user.pk).exists():
-            return "instructor"
-        if self.tas.filter(pk=user.pk).exists():
-            return "ta"
-        if self.students.filter(pk=user.pk).exists():
-            return "student"
-        return None
+        return (
+            self.enrollments.filter(user_id=user.pk)
+            .values_list("role", flat=True)
+            .first()
+        )
 
     # endregion
+
+    # region Roster
+
+    def users_with_role(self, role: str) -> QuerySet:
+        return User.objects.filter(enrollments__course=self, enrollments__role=role)
+
+    @property
+    def instructors(self) -> QuerySet:
+        return self.users_with_role(Role.INSTRUCTOR)
+
+    @property
+    def tas(self) -> QuerySet:
+        return self.users_with_role(Role.TA)
+
+    @property
+    def students(self) -> QuerySet:
+        return self.users_with_role(Role.STUDENT)
+
+    def enroll(self, user, role: str) -> None:
+        """Give ``user`` ``role`` in this course, replacing any role they already hold."""
+        Enrollment.objects.update_or_create(
+            course=self, user=user, defaults={"role": role}
+        )
+
+    def set_role_members(self, role: str, users) -> None:
+        """Make ``users`` exactly the members holding ``role``. Users moved in from another
+        role change role; members not listed lose this role (and their enrollment)."""
+        users = list(users)
+        self.enrollments.filter(role=role).exclude(
+            user_id__in=[u.pk for u in users]
+        ).delete()
+        for user in users:
+            self.enroll(user, role)
+
+    def unenroll(self, user) -> None:
+        self.enrollments.filter(user_id=user.pk).delete()
+
+    # endregion
+
+
+class Enrollment(models.Model):
+    """A user's single role in a course."""
+
+    course = models.ForeignKey(
+        Course, on_delete=models.CASCADE, related_name="enrollments"
+    )
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="enrollments")
+    role = models.CharField(max_length=20, choices=Role)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["course", "user"], name="enrollment_one_role_per_course"
+            ),
+            models.CheckConstraint(
+                condition=models.Q(role__in=Role.values), name="enrollment_role_valid"
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.user} ({self.get_role_display()}) in {self.course}"
 
 
 class Assignment(models.Model):
     course = models.ForeignKey(
         Course,
         on_delete=models.CASCADE,
-        related_name="assignments",
-    )
-    source_files: models.ManyToManyField = models.ManyToManyField(
-        "LeanSourceFile",
-        blank=True,
         related_name="assignments",
     )
     title = models.CharField(max_length=255)
@@ -208,9 +295,12 @@ class LeanSourceFile(models.Model):
     title = models.CharField(max_length=255)
     slug = models.SlugField(max_length=100, unique=True)
     content = models.TextField(blank=True)
-    created_by = models.ForeignKey(
+    # SET_NULL so deleting an author doesn't pull the file out of other courses' problems.
+    created_by: models.ForeignKey = models.ForeignKey(
         User,
-        on_delete=models.CASCADE,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
         related_name="lean_source_files",
     )
     created_at = models.DateTimeField(auto_now_add=True)
@@ -226,21 +316,19 @@ class Problem(models.Model):
     assignment = models.ForeignKey(
         Assignment, on_delete=models.CASCADE, related_name="problems"
     )
-    visible_source_files: models.ManyToManyField = models.ManyToManyField(
+    # Every attached file is compiled into submissions; ProblemSourceFile.visible decides
+    # whether students can read it on this problem.
+    source_files: models.ManyToManyField = models.ManyToManyField(
         "LeanSourceFile",
+        through="ProblemSourceFile",
         blank=True,
-        related_name="visible_in_problems",
-        help_text=(
-            "Imported source files students can view on this problem. Others stay hidden "
-            "but are still compiled into submissions."
-        ),
+        related_name="problems",
     )
     title = models.CharField(
         max_length=255,
         blank=True,
         help_text="Optional display name shown to students; defaults to its position, e.g. Problem 3.",
     )
-    statement = models.TextField(blank=True)
     required_code = models.TextField(
         blank=True,
         default="",
@@ -272,11 +360,11 @@ class Problem(models.Model):
             "theorem the student proves). Blank = skip the axiom check."
         ),
     )
-    allowed_axioms = models.CharField(
-        max_length=500,
+    allowed_axioms = models.JSONField(
+        default=list,
         blank=True,
         help_text=(
-            "Comma-separated extra axioms the proof may depend on, beyond Lean's standard "
+            "Extra axioms the proof may depend on, beyond Lean's standard "
             "sound ones (propext, Classical.choice, Quot.sound): e.g. axioms this problem "
             "provides."
         ),
@@ -286,6 +374,11 @@ class Problem(models.Model):
 
     class Meta:
         ordering = ["order", "created_at"]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(points__gte=1), name="problem_points_positive"
+            ),
+        ]
 
     def __str__(self) -> str:
         return f"{self.assignment.title}: {self.display_name}"
@@ -327,22 +420,39 @@ class Problem(models.Model):
         return "Problem"
 
 
-class ProblemBlock(models.Model):
-    BLOCK_TYPE_TEXT = "text"
-    BLOCK_TYPE_FIXED_CODE = "fixed_code"
-    BLOCK_TYPE_EDITABLE_CODE = "editable_code"
+class ProblemSourceFile(models.Model):
+    problem = models.ForeignKey(
+        Problem, on_delete=models.CASCADE, related_name="source_file_links"
+    )
+    file = models.ForeignKey(
+        LeanSourceFile, on_delete=models.CASCADE, related_name="problem_links"
+    )
+    visible = models.BooleanField(
+        default=True,
+        help_text="Students can read this file on the problem. Hidden files still compile.",
+    )
 
-    BLOCK_TYPE_CHOICES = [
-        (BLOCK_TYPE_TEXT, "Plain Text"),
-        (BLOCK_TYPE_FIXED_CODE, "Fixed Code"),
-        (BLOCK_TYPE_EDITABLE_CODE, "Editable Code"),
-    ]
+    class Meta:
+        # Files compile in this order, so it must be stable.
+        ordering = ["file_id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["problem", "file"], name="problemsourcefile_unique"
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.file} on {self.problem}"
+
+
+class ProblemBlock(models.Model):
+    BlockType = BlockType
 
     problem = models.ForeignKey(
         Problem, on_delete=models.CASCADE, related_name="blocks"
     )
     block_type = models.CharField(
-        max_length=20, choices=BLOCK_TYPE_CHOICES, default=BLOCK_TYPE_EDITABLE_CODE
+        max_length=20, choices=BlockType, default=BlockType.EDITABLE_CODE
     )
     content = models.TextField(blank=True)
     order = models.PositiveIntegerField(default=0)
@@ -350,23 +460,19 @@ class ProblemBlock(models.Model):
     class Meta:
         ordering = ["order"]
         unique_together = ["problem", "order"]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(block_type__in=BlockType.values),
+                name="problemblock_block_type_valid",
+            ),
+        ]
 
     def __str__(self) -> str:
         return f"{self.problem.title} - {self.get_block_type_display()} (#{self.order})"
 
 
 class Submission(models.Model):
-    STATUS_PENDING = "pending"
-    STATUS_PASSED = "passed"
-    STATUS_FAILED = "failed"
-    STATUS_ERROR = "error"
-
-    STATUS_CHOICES = [
-        (STATUS_PENDING, "Pending"),
-        (STATUS_PASSED, "Passed"),
-        (STATUS_FAILED, "Failed"),
-        (STATUS_ERROR, "Error"),
-    ]
+    Status = SubmissionStatus
 
     problem = models.ForeignKey(
         Problem, on_delete=models.CASCADE, related_name="submissions"
@@ -375,12 +481,26 @@ class Submission(models.Model):
     code = models.TextField()
     created_at = models.DateTimeField(auto_now_add=True)
     status = models.CharField(
-        max_length=10, choices=STATUS_CHOICES, default=STATUS_PENDING
+        max_length=10, choices=SubmissionStatus, default=SubmissionStatus.PENDING
     )
     result = models.TextField(blank=True)
 
     class Meta:
         ordering = ["-created_at"]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(status__in=SubmissionStatus.values),
+                name="submission_status_valid",
+            ),
+        ]
+        indexes = [
+            # Grading and the attempt list fetch one user's submissions to one problem,
+            # newest first.
+            models.Index(
+                fields=["problem", "user", "created_at"],
+                name="submission_problem_user_idx",
+            ),
+        ]
 
     def __str__(self) -> str:
         return (

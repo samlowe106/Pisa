@@ -21,9 +21,17 @@
 <c-card heading="Description">
     <p>{{ assignment.description|linebreaks }}</p>
 </c-card>
-{% if source_files %}
+{% if source_files or attach_form %}
 <c-card>
     <c-source-files :source_files="source_files" />
+    {% if attach_form %}
+    <form method="post" action="{% url 'homework:assignment_attach_source_file' course_slug=assignment.course.slug assignment_slug=assignment.slug %}">
+        {% csrf_token %}
+        <p class="meta">Attach one of your source files to every problem in this assignment. Problems that already have it keep their current visibility.</p>
+        <c-form-fields :form="attach_form" />
+        <button class="button secondary" type="submit">Attach to all problems</button>
+    </form>
+    {% endif %}
 </c-card>
 {% endif %}
 <c-card heading="Problems">

@@ -10,6 +10,8 @@ from .models import (
     LeanSourceFile,
     Problem,
     ProblemBlock,
+    ProblemSourceFile,
+    Role,
 )
 from .thumbnails import available_thumbnail_presets
 
@@ -52,6 +54,24 @@ class EmailRosterField(forms.CharField):
         # On edit, `value` is the list/queryset of current members -> show their emails.
         if value and not isinstance(value, str):
             return ", ".join(u.email for u in value if getattr(u, "email", ""))
+        return value
+
+
+class CommaListField(forms.Field):
+    """A list of names stored as JSON but edited as one comma-separated text input."""
+
+    widget = forms.TextInput
+
+    def __init__(self, *args, **kwargs) -> None:
+        kwargs.setdefault("required", False)
+        super().__init__(*args, **kwargs)
+
+    def to_python(self, value) -> list[str]:
+        return [part.strip() for part in (value or "").split(",") if part.strip()]
+
+    def prepare_value(self, value):
+        if isinstance(value, list):
+            return ", ".join(value)
         return value
 
 
@@ -138,6 +158,11 @@ class CourseForm(forms.ModelForm):
         cleaned = super().clean()
         # A user may hold only one role in a course.
         role_of: dict[int, str] = {}
+        # Without the instructors field (non-admins), current instructors still hold that
+        # role, and listing them elsewhere would silently demote them.
+        if "instructors" not in self.fields and self.instance.pk:
+            for instructor in self.instance.instructors:
+                role_of[instructor.pk] = "instructors"
         for role in ("instructors", "tas", "students"):
             for member in cleaned.get(role) or []:
                 if member.pk in role_of and role_of[member.pk] != role:
@@ -160,18 +185,20 @@ class CourseForm(forms.ModelForm):
             bands[0] > bands[1] > bands[2] > bands[3]
         ):
             self.add_error(None, "Grade cutoffs must strictly descend: A > B > C > D.")
+        if bands[0] is not None and bands[0] > 100:
+            self.add_error("grade_a_min", "Cutoffs are percentages, at most 100.")
         return cleaned
 
     def apply_rosters(self, course) -> None:
-        """Write the M2M rosters from cleaned data (instructors only when the field exists)."""
+        """Write the rosters from cleaned data (instructors only when the field exists)."""
         if "instructors" in self.cleaned_data:
-            course.instructors.set(self.cleaned_data["instructors"])
-        course.tas.set(self.cleaned_data.get("tas", []))
-        course.students.set(self.cleaned_data.get("students", []))
+            course.set_role_members(Role.INSTRUCTOR, self.cleaned_data["instructors"])
+        course.set_role_members(Role.TA, self.cleaned_data.get("tas", []))
+        course.set_role_members(Role.STUDENT, self.cleaned_data.get("students", []))
 
 
 class AssignmentForm(forms.ModelForm):
-    """Create/edit an assignment: content fields plus which Lean source files it imports."""
+    """Create/edit an assignment's content fields."""
 
     class Meta:
         model = Assignment
@@ -182,12 +209,10 @@ class AssignmentForm(forms.ModelForm):
             "description",
             "due_date",
             "is_published",
-            "source_files",
         ]
         widgets = {
             "description": forms.Textarea(attrs={"rows": 4}),
             "due_date": forms.DateTimeInput(attrs={"type": "datetime-local"}),
-            "source_files": forms.SelectMultiple(attrs={"size": 6}),
         }
 
 
@@ -217,46 +242,66 @@ class ProblemForm(forms.ModelForm):
         label="Allowed constructs",
         help_text="Checked constructs are permitted here despite the global blacklist.",
     )
+    allowed_axioms = CommaListField(
+        label="Allowed axioms",
+        help_text=(
+            "Comma-separated extra axioms the proof may depend on, beyond Lean's standard "
+            "sound ones (propext, Classical.choice, Quot.sound)."
+        ),
+    )
 
     class Meta:
         model = Problem
         fields = [
             "title",
-            "statement",
             "required_code",
             "grading_stub",
             "points",
             "order",
-            "visible_source_files",
             "allowed_constructs",
             "axiom_target",
             "allowed_axioms",
         ]
-        labels = {
-            "title": "Name",
-            "visible_source_files": "Source files visible to students",
-        }
+        labels = {"title": "Name"}
         help_texts = {
             "title": "Optional. Shown to students; defaults to “Problem N” (its position).",
-            "visible_source_files": (
-                "Only this assignment's imported files are listed. Unchecked files stay "
-                "hidden from students but are still compiled into submissions."
-            ),
         }
         widgets = {
-            "statement": forms.Textarea(attrs={"rows": 4}),
             "required_code": forms.Textarea(attrs={"rows": 4, "class": "mono"}),
             "grading_stub": forms.Textarea(attrs={"rows": 6, "class": "mono"}),
             "points": forms.NumberInput(attrs={"type": "number", "min": "1"}),
-            "visible_source_files": forms.CheckboxSelectMultiple(),
         }
 
-    def limit_visible_source_files(self, queryset: QuerySet[LeanSourceFile]) -> None:
-        """Offer only these files (the assignment's imports) as visible-file choices."""
-        field = cast(
-            "forms.ModelMultipleChoiceField", self.fields["visible_source_files"]
-        )
-        field.queryset = queryset
+
+class ProblemSourceFileForm(forms.ModelForm):
+    """Attach one Lean source file to a problem, visible to students or hidden."""
+
+    class Meta:
+        model = ProblemSourceFile
+        fields = ["file", "visible"]
+        labels = {"visible": "Visible to students"}
+
+    def __init__(
+        self, *args, file_queryset: QuerySet[LeanSourceFile] | None = None, **kwargs
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        if file_queryset is not None:
+            cast("forms.ModelChoiceField", self.fields["file"]).queryset = file_queryset
+
+
+class AttachSourceFileForm(forms.Form):
+    """Attach one library file to every problem in an assignment."""
+
+    file = forms.ModelChoiceField(queryset=LeanSourceFile.objects.none())
+    visible = forms.BooleanField(
+        required=False, initial=True, label="Visible to students"
+    )
+
+    def __init__(
+        self, *args, file_queryset: QuerySet[LeanSourceFile], **kwargs
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        cast("forms.ModelChoiceField", self.fields["file"]).queryset = file_queryset
 
 
 class ProblemBlockForm(forms.ModelForm):

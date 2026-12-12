@@ -1,8 +1,9 @@
 import json
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, ClassVar
 
 from django.contrib.auth.decorators import login_required
 from django.contrib.auth.mixins import LoginRequiredMixin
+from django.db.models import Q
 from django.forms import inlineformset_factory
 
 # HttpResponseBase: View.as_view() reads cls.dispatch.__annotations__ at class-definition
@@ -28,6 +29,7 @@ from django.views.generic import (
 from ..forms import (
     ProblemBlockForm,
     ProblemForm,
+    ProblemSourceFileForm,
 )
 from ..lean_runner import (
     assemble_lean_submission_source,
@@ -37,8 +39,10 @@ from ..lean_runner import (
 )
 from ..models import (
     Assignment,
+    LeanSourceFile,
     Problem,
     ProblemBlock,
+    ProblemSourceFile,
     Submission,
 )
 from ..selectors import accessible_problems, editable_courses, editable_problems
@@ -56,7 +60,6 @@ ProblemFormSet = inlineformset_factory(
     can_delete=True,
     fields=[
         "title",
-        "statement",
         "required_code",
         "grading_stub",
         "points",
@@ -72,6 +75,68 @@ ProblemBlockFormSet = inlineformset_factory(
     can_delete=True,
     fields=["block_type", "content", "order"],
 )
+
+ProblemSourceFileFormSet = inlineformset_factory(
+    Problem,
+    ProblemSourceFile,
+    form=ProblemSourceFileForm,
+    extra=1,
+    can_delete=True,
+    fields=["file", "visible"],
+)
+
+
+def attachable_source_files(user, assignment) -> QuerySet[LeanSourceFile]:
+    """Files an editor may attach to a problem: their own library, plus anything already
+    attached somewhere in this assignment (e.g. a colleague's file carried over by a
+    course renewal)."""
+    return (
+        LeanSourceFile.objects.filter(
+            Q(created_by=user) | Q(problem_links__problem__assignment=assignment)
+        )
+        .distinct()
+        .order_by("title")
+    )
+
+
+def hidden_here_visible_elsewhere(problem) -> list[dict]:
+    """Files hidden on ``problem`` but visible on another problem of the same assignment.
+    Students can open the other problem, so hiding the file here hides nothing."""
+    hidden_ids = problem.source_file_links.filter(visible=False).values_list(
+        "file_id", flat=True
+    )
+    elsewhere = (
+        ProblemSourceFile.objects.filter(
+            problem__assignment=problem.assignment,
+            visible=True,
+            file_id__in=hidden_ids,
+        )
+        .exclude(problem=problem)
+        .select_related("file", "problem")
+    )
+    return [
+        {"file": link.file, "problem": link.problem.display_name} for link in elsewhere
+    ]
+
+
+class _ProblemFormsetsMixin(FormsetMixin):
+    formset_classes: ClassVar = {
+        "block_formset": ProblemBlockFormSet,
+        "source_file_formset": ProblemSourceFileFormSet,
+    }
+
+    # Not return-typed: like FormsetMixin, this mixin only gets request/_assignment from the
+    # concrete view it's combined with.
+    def get_formset_kwargs(self, name):
+        if name == "source_file_formset":
+            return {
+                "form_kwargs": {
+                    "file_queryset": attachable_source_files(
+                        self.request.user, self._assignment()
+                    )
+                }
+            }
+        return {}
 
 
 def _problem_by_number(problem_queryset, kwargs) -> Problem:
@@ -129,14 +194,13 @@ def build_problem_pager(number: int, total: int) -> dict | None:
     }
 
 
-class ProblemCreateView(LoginRequiredMixin, FormsetMixin, CreateView):
-    """Add a problem (with its content-block formset) to an assignment the user instructs."""
+class ProblemCreateView(LoginRequiredMixin, _ProblemFormsetsMixin, CreateView):
+    """Add a problem (with its content blocks and source files) to an assignment the user
+    instructs."""
 
     model = Problem
     form_class = ProblemForm
     template_name = "homework/problem_form.html"
-    formset_class = ProblemBlockFormSet
-    formset_context_name = "block_formset"
 
     def dispatch(self, request, *args, **kwargs) -> HttpResponseBase:
         self.assignment = get_object_or_404(
@@ -147,10 +211,8 @@ class ProblemCreateView(LoginRequiredMixin, FormsetMixin, CreateView):
         )
         return super().dispatch(request, *args, **kwargs)
 
-    def get_form(self, form_class=None) -> ProblemForm:
-        form = cast("ProblemForm", super().get_form(form_class))
-        form.limit_visible_source_files(self.assignment.source_files.all())
-        return form
+    def _assignment(self) -> Assignment:
+        return self.assignment
 
     def get_context_data(self, **kwargs) -> dict:
         context = super().get_context_data(**kwargs)
@@ -166,28 +228,26 @@ class ProblemCreateView(LoginRequiredMixin, FormsetMixin, CreateView):
 
 
 class ProblemUpdateView(
-    LoginRequiredMixin, FormsetMixin, ResolvedObjectMixin, UpdateView
+    LoginRequiredMixin, _ProblemFormsetsMixin, ResolvedObjectMixin, UpdateView
 ):
-    """Edit a problem (and its content-block formset) in an assignment the user instructs."""
+    """Edit a problem (and its content blocks and source files) in an assignment the user
+    instructs."""
 
     model = Problem
     form_class = ProblemForm
     template_name = "homework/problem_form.html"
-    formset_class = ProblemBlockFormSet
-    formset_context_name = "block_formset"
     object_resolver = staticmethod(_problem_by_number)
 
     def get_queryset(self) -> QuerySet:
         return editable_problems(self.request.user)
 
-    def get_form(self, form_class=None) -> ProblemForm:
-        form = cast("ProblemForm", super().get_form(form_class))
-        form.limit_visible_source_files(self.object.assignment.source_files.all())
-        return form
+    def _assignment(self) -> Assignment:
+        return self.object.assignment
 
     def get_context_data(self, **kwargs) -> dict:
         context = super().get_context_data(**kwargs)
         context["assignment"] = self.object.assignment
+        context["visibility_warnings"] = hidden_here_visible_elsewhere(self.object)
         return context
 
     def get_success_url(self) -> str:
@@ -195,7 +255,7 @@ class ProblemUpdateView(
 
 
 class ProblemDetailView(LoginRequiredMixin, ResolvedObjectMixin, DetailView):
-    """A problem's statement, editor, imported source files, and the viewer's own submission
+    """A problem's content blocks, editor, source files, and the viewer's own submission
     history for it."""
 
     model = Problem
@@ -223,21 +283,30 @@ class ProblemDetailView(LoginRequiredMixin, ResolvedObjectMixin, DetailView):
         due = self.object.assignment.due_date
         context["due_date"] = due
         context["past_due"] = bool(due and due < timezone.now())
+        links = self.object.source_file_links.select_related("file")
         if self.object.assignment.course.is_course_staff(self.request.user):
-            # Course staff (incl. TAs) see every imported file, tagged with whether
+            # Course staff (incl. TAs) see every attached file, tagged with whether
             # students can view it here.
-            visible_ids = set(
-                self.object.visible_source_files.values_list("id", flat=True)
-            )
-            files = list(self.object.assignment.source_files.order_by("pk"))
-            for source_file in files:
-                source_file.show_visibility = True
-                source_file.visible_here = source_file.id in visible_ids
+            files = []
+            for link in links:
+                link.file.show_visibility = True
+                link.file.visible_here = link.visible
+                files.append(link.file)
             context["source_files"] = files
         else:
-            context["source_files"] = self.object.visible_source_files.order_by("pk")
+            context["source_files"] = [link.file for link in links if link.visible]
+        # Leading text blocks (the statement) render above the source files, the rest below.
+        blocks = list(self.object.blocks.all())
+        intro_count = 0
+        while (
+            intro_count < len(blocks)
+            and blocks[intro_count].block_type == ProblemBlock.BlockType.TEXT
+        ):
+            intro_count += 1
+        context["intro_blocks"] = blocks[:intro_count]
+        context["body_blocks"] = blocks[intro_count:]
         context["editable_blocks"] = self.object.blocks.filter(
-            block_type=ProblemBlock.BLOCK_TYPE_EDITABLE_CODE
+            block_type=ProblemBlock.BlockType.EDITABLE_CODE
         ).order_by("order")
         # Load CodeMirror (base.html) for the editor + highlighted source-file viewers.
         context["use_codemirror"] = True
@@ -311,7 +380,7 @@ class ProblemSubmitView(View):
             problem=problem,
             user=request.user,
             code=submission_code,
-            status=Submission.STATUS_PENDING,
+            status=Submission.Status.PENDING,
         )
 
         status, result = grade_lean_submission(
@@ -325,7 +394,7 @@ class ProblemSubmitView(View):
         submission.result = result
         submission.save(update_fields=["status", "result"])
 
-        score = problem.points if status == Submission.STATUS_PASSED else 0
+        score = problem.points if status == Submission.Status.PASSED else 0
         return JsonResponse(
             {
                 "submission_id": submission.pk,

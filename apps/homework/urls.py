@@ -68,6 +68,11 @@ urlpatterns = [
         name="assignment_update",
     ),
     path(
+        "courses/<slug:course_slug>/<slug:assignment_slug>/source-files/attach/",
+        views.AssignmentAttachSourceFileView.as_view(),
+        name="assignment_attach_source_file",
+    ),
+    path(
         "courses/<slug:course_slug>/<slug:assignment_slug>/problems/new/",
         views.ProblemCreateView.as_view(),
         name="problem_create",
